@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+## 0.1.50 - 2026-12-13
+
 - Claude Code learning capture now skips `isMeta` user records. Claude Code writes skill bodies and tool guides into the transcript as such records; capture marked them as direct user text, so a tool's design guide became learned user preferences (NOBLIVION-288).
 - An extract job whose source text fails the secret check in a later window now fails permanently before the first model call, with the same error "unsafe final provider context". Before, the earlier windows used model time first. The worker checks the first request of every pending window up front; the check before each call stays, because a continuation also holds model output (NOBLIVION-285).
 
