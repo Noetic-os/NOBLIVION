@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+## 0.1.51 - 2026-12-14
+
 - `noblivion learning exclude-injected` previews active notes learned from injected Claude Code records and excludes them with `--apply`. Back up the database before applying (NOBLIVION-288).
 
 - Learning skips facts that are raw transcript fragments, and `noblivion learning exclude-noise-facts` previews or excludes matching stored facts (NOBLIVION-289).
