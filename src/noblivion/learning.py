@@ -23,7 +23,7 @@ from typing import Any
 
 from noblivion import db, learning_batch, learning_ranges
 
-from .learning_extract import is_noise_note
+from .learning_extract import is_noise_fact, is_noise_note
 from .learning_values import LearningError as LearningError
 from .learning_values import SemanticSnapshotChanged as SemanticSnapshotChanged
 from .learning_values import canonical_json, text_hash, validate_safe_text, validate_text
@@ -1667,6 +1667,9 @@ class LearningLedger:
             for ref in result["evidence"]
         ):
             raise LearningError("fact requires user or tool evidence")
+        if category == "fact" and is_noise_fact(statement):
+            # A resumed job can still carry decisions saved before the extraction check.
+            return {"action": "reject", "reason": "statement is operational noise"}
         if result["scope"] == "general" and category not in {"preference", "workflow"}:
             raise LearningError("only user preferences and workflows may have general scope")
         if category == "proven_fix":
@@ -2028,11 +2031,15 @@ class LearningLedger:
                 raise LearningError("edited memory failed shared validation: " + str(exc)) from exc
             return self._write_note(validated, row["project"], row["root"], row, "edit")
 
-    def exclude(self, note_id: str) -> dict[str, Any]:
+    def exclude(self, note_id: str, *, expected_revision: int | None = None) -> dict[str, Any]:
         with db.write_tx(self.conn):
             row = self.conn.execute(
                 "SELECT * FROM learning_notes WHERE note_id=?", (note_id,)
             ).fetchone()
+            if expected_revision is not None and (
+                not row or row["status"] != "active" or row["revision"] != expected_revision
+            ):
+                raise RevisionConflict("expected active note revision does not match")
             if not row:
                 raise LearningError("unknown note")
             self._exclude_notes([row])

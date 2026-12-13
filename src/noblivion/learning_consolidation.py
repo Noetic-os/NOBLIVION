@@ -20,6 +20,7 @@ from . import db
 from .learning_extract import (
     contains_authority,
     contains_injection,
+    is_noise_fact,
     is_noise_note,
     is_quoted_or_injected,
     source_date,
@@ -226,6 +227,8 @@ class ConsolidationLedger:
             raise LearningError("invalid claim scope")
         if contains_authority(statement) or contains_injection(statement):
             raise LearningError("claim cannot grant authority")
+        if category == "fact" and is_noise_fact(statement):
+            raise LearningError("statement is operational noise")
         if kind == "inference":
             if (
                 category != "fact"

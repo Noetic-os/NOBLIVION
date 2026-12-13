@@ -35,6 +35,7 @@ from .learning import (
 from .learning_context import dependent_decisions, isolate_notes, secret_in_text
 from .learning_extract import (
     EXTRACTION_SCHEMA,
+    FACT_PROMPT,
     RESPONSE_FAILURES,
     SEMANTIC_PROMPT,
     SEMANTIC_SCHEMA,
@@ -409,12 +410,16 @@ def piece_leaves(splits, slot: int = 0):
         yield slot
 
 
-def extraction_messages(piece, existing, returned, continuation) -> list[dict]:
+def extraction_prompt(contract: int) -> str:
+    return SYSTEM_PROMPT + FACT_PROMPT if contract >= 4 else SYSTEM_PROMPT
+
+
+def extraction_messages(piece, existing, returned, continuation, *, contract: int) -> list[dict]:
     """The provider request for one extraction piece."""
     return [
         {
             "role": "system",
-            "content": SYSTEM_PROMPT + CONTINUATION_PROMPT,
+            "content": extraction_prompt(contract) + CONTINUATION_PROMPT,
         },
         {
             "role": "user",
@@ -587,18 +592,19 @@ REQUEST_PROVIDER = ("provider_type", "endpoint", "model", "reasoning_effort")
 # comparison, it takes the same nearest selection; with an answer it keeps the
 # full comparison. Over its task bound with no comparison in the current stage,
 # it also takes the nearest selection instead of failing (LearningWorker._bound_stage).
-EXTRACTION_CONTRACT = 3
+# NOBLIVION-289: version 4 tightens the definition of a fact in the prompt.
+EXTRACTION_CONTRACT = 4
 # Releases up to 0.1.24 stored no contract. Their contract is version 1.
 LEGACY_EXTRACTION_CONTRACT = 1
 # Every version this worker can run. A started job continues under its own one.
-SUPPORTED_CONTRACTS = (1, 2, 3)
+SUPPORTED_CONTRACTS = (1, 2, 3, 4)
 # The first version that always compares with the nearest targets only.
 NEAREST_CONTRACT = 3
 # Consolidation and draft jobs use only version 1 text, which version 2 keeps
 # unchanged. They freeze version 1, so their started stages keep matching.
 DERIVATION_CONTRACT = 1
 # Characters per window are window_chars times this factor.
-WINDOW_SCALE = {1: 1, 2: 2, 3: 2}
+WINDOW_SCALE = {1: 1, 2: 2, 3: 2, 4: 2}
 # The exact configuration shape frozen by releases up to 0.1.24.
 LEGACY_SETTINGS = (
     "max_attempts",
@@ -1283,7 +1289,9 @@ class LearningWorker:
                     piece = window_piece(windows[unit_index], slot)
                     if contract >= 2 and not learnable_window(piece):
                         continue
-                    if unsafe_request(extraction_messages(piece, existing, [], 0)):
+                    if unsafe_request(
+                        extraction_messages(piece, existing, [], 0, contract=contract)
+                    ):
                         raise ValidationError("unsafe final provider context")
             state.update(
                 fingerprint=fingerprint,
@@ -1650,7 +1658,11 @@ class LearningWorker:
                     for d in row["candidates"]
                 ]
                 messages = extraction_messages(
-                    piece, existing, [d["statement"] for d in previous], continuation
+                    piece,
+                    existing,
+                    [d["statement"] for d in previous],
+                    continuation,
+                    contract=job.get("contract", LEGACY_EXTRACTION_CONTRACT),
                 )
                 try:
                     outcome = self._validated_call(

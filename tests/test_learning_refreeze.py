@@ -39,7 +39,6 @@ def freeze_under_contract_1(ledger, monkeypatch, provider, **limits):
     frozen = progress(ledger)
     assert frozen["execution_configuration"]["contract"] == 1
     monkeypatch.undo()
-    assert learning_worker.EXTRACTION_CONTRACT == 3
     reopen(ledger)
     return first, frozen
 
@@ -59,10 +58,10 @@ def test_job_frozen_with_no_work_freezes_again_under_the_newest_contract(ledger,
     assert result["status"] == "done"
     after = progress(ledger)
     assert after["refrozen_from"] == 1
-    assert after["execution_configuration"]["contract"] == 3
-    assert after["call_configuration"]["contract"] == 3
+    assert after["execution_configuration"]["contract"] == learning_worker.EXTRACTION_CONTRACT
+    assert after["call_configuration"]["contract"] == learning_worker.EXTRACTION_CONTRACT
     assert after["execution_fingerprint"] != frozen["execution_fingerprint"]
-    # Contract 3 keeps the contract 2 windows (twice as large) and batched semantic calls.
+    # Later contracts keep the larger windows and batched semantic calls from contract 2.
     assert provider.offsets == [0] and "semantic" not in provider.calls
     assert provider.calls.count("batch") == 2
 
@@ -82,7 +81,9 @@ def test_job_with_a_failed_call_and_no_page_freezes_again(ledger, monkeypatch):
     assert first["status"] == "failed" and first["permanent"] is False
     assert "call_configuration" in frozen and pages(ledger) == 0
     assert run(ledger, provider)["status"] == "done"
-    assert progress(ledger)["execution_configuration"]["contract"] == 3
+    assert progress(ledger)["execution_configuration"]["contract"] == (
+        learning_worker.EXTRACTION_CONTRACT
+    )
     assert provider.offsets == [0]
 
 

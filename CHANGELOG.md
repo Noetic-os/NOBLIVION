@@ -10,6 +10,8 @@ All notable changes to NOBLIVION. The format follows
 
 - `noblivion learning exclude-injected` previews active notes learned from injected Claude Code records and excludes them with `--apply`. Back up the database before applying (NOBLIVION-288).
 
+- Learning skips facts that are raw transcript fragments, and `noblivion learning exclude-noise-facts` previews or excludes matching stored facts (NOBLIVION-289).
+
 ## 0.1.50 - 2026-12-13
 
 - Claude Code learning capture now skips `isMeta` user records. Claude Code writes skill bodies and tool guides into the transcript as such records; capture marked them as direct user text, so a tool's design guide became learned user preferences (NOBLIVION-288).

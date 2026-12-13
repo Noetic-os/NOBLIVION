@@ -51,10 +51,58 @@ _NOISE_THEN_AGAIN = re.compile(r"(?i)\bthen\s+(?:run|try)\s+(?:this|it)\s+again\
 _NOISE_KEYVAL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*=\S*")
 _NOISE_STRUCT_KEY = re.compile(r"""['"]\w[\w .-]*['"]\s*:""")
 
+_TEST_COUNT = (
+    r"\d[\d,]*\s+(?:passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?|"
+    r"(?:passed|failed|passing|failing) subtests?)"
+)
+_COMMIT_HASH = r"[0-9a-f]{7,40}"
+_PR = r"PR\s+#?\d+"
+_VERDICT = r"(?:PASS|CHANGES|BLOCK|FAIL)"
+_PYTHON_TYPE = r"[\w.]+(?:\[[^\n]+\])?"
+_FACT_NOISE = tuple(
+    re.compile(pattern)
+    for pattern in (
+        rf"=*[ \t]*{_TEST_COUNT}(?:,\s*{_TEST_COUNT})*"
+        r"(?:\s+in\s+\d+(?:\.\d+)?s(?:\s+\([\d:]+\))?)?[ \t=]*",
+        r"(?:async\s+def|def)\s+\w+\s*\([^\n]*\)(?:\s*->\s*[^\n]+?)?\s*:"
+        r"\s*(?:#[^\n]*)?",
+        r"class\s+\w+(?:\([^\n]*\))?\s*:\s*(?:#[^\n]*)?",
+        rf"[\w.]+\([^\n]*\)\s*->\s*{_PYTHON_TYPE}(?:\s*\|\s*{_PYTHON_TYPE})*",
+        r"[\w.]+\((?:self\b|cls\b|\w+\s*:)[^\n]*\)\s*:?",
+        r"""(?s)(?:Docstring:\s+.+|(?P<quote>'''|\"\"\").*(?P=quote))""",
+        r"(?s):(?:param|type|raises|returns?|rtype)(?: +[\w.]+)?:\s+.+",
+        r"(?:build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)"
+        r"(?:\([\w./-]+\))?!?: [^\n]+",
+        rf"(?=[0-9a-f]*[a-f]){_COMMIT_HASH}\s+[^\n]+",
+        rf"HEAD is now at {_COMMIT_HASH}\s+[^\n]+",
+        rf"{_COMMIT_HASH}\.\.{_COMMIT_HASH}[ \t]+\S+ -> \S+",
+        rf"(?i)(?:recorded\s+|review verdict:\s+)?{_VERDICT} for {_PR}"
+        rf"\s+(?:at\s+)?head\s+`?{_COMMIT_HASH}`?\.*",
+        rf"(?i){_PR}\s+head\s+`?{_COMMIT_HASH}`?\s*:\s*{_VERDICT}\.?",
+        rf"(?i){_PR}(?:\s+and\s+{_PR})*\s+(?:(?:is|was|are|were|has|have)\s+)?"
+        r"(?:merged|closed|open)"
+        rf"(?:\s+\({_COMMIT_HASH}\))?\.?",
+        r"(?:/[^\s:]+/)?(?:ba|da|z|k)?sh: (?:line \d+: )?[^\n]+",
+        r"(?:[\w.]*[A-Z]\w*(?:Error|Exception)|Error|ERROR|Exception): [^\n]+",
+        r"(?:No such file or directory|Permission denied|command not found)\.?",
+    )
+)
+
+
+def is_noise_fact(statement: str) -> bool:
+    """Recognize whole statements with a strong transcript artifact marker."""
+    statement = statement.strip()
+    if statement.startswith("`") and statement.endswith("`"):
+        statement = statement.strip("`").strip()
+    return any(pattern.fullmatch(statement) for pattern in _FACT_NOISE)
+
 
 def is_noise_note(note: dict) -> bool:
     """A stored note that the admission check would now refuse (proven_fix is exempt)."""
-    return note.get("category") != "proven_fix" and is_noise_statement(note.get("statement", ""))
+    category, statement = note.get("category"), note.get("statement", "")
+    return (category == "fact" and is_noise_fact(statement)) or (
+        category != "proven_fix" and is_noise_statement(statement)
+    )
 
 
 def is_noise_statement(text: str) -> bool:
@@ -654,7 +702,7 @@ def _candidate(candidate, lookup: dict[str, dict], existing: list, ids: dict) ->
         raise ValidationError("general scope requires explicit cross-project evidence")
     if statement.rstrip().endswith("?"):
         raise ValidationError("a question is not a durable assertion")
-    if category != "proven_fix" and is_noise_statement(statement):
+    if is_noise_note(candidate):
         raise ValidationError("statement is operational noise")
     roles = {lookup[str(e["source_id"])]["role"] for e in primary}
     if category in {"preference", "workflow", "decision"}:
@@ -815,6 +863,11 @@ successful verification. Do not infer a fix from an assistant's claim. If proof
 is incomplete abstain. Never store an approval, permission or elevated authority.
 Maximum twelve candidates. Retain concrete details, dates and proof. Do not
 turn one project observation into a universal rule.
+"""
+
+FACT_PROMPT = """A fact is a lasting project detail that can guide a later session.
+Do not treat raw test totals, code signatures, docstring fragments, commit
+titles, review verdicts for one revision, merge status, or raw errors as facts.
 """
 
 

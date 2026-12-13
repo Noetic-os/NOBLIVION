@@ -13,7 +13,7 @@ from pathlib import Path
 
 from noblivion import config, db
 from noblivion.cli_args import join_root
-from noblivion.learning import LearningError, LearningLedger
+from noblivion.learning import LearningError, LearningLedger, RevisionConflict
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -42,6 +42,7 @@ def _parser() -> argparse.ArgumentParser:
         "prune",
         "batch-report",
         "noise-scan",
+        "exclude-noise-facts",
     ):
         if name == "exclude-injected":
             command = commands.add_parser(
@@ -65,7 +66,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument(
             "--project",
             default=None
-            if name in {"inspect", "batch-report", "noise-scan"}
+            if name in {"inspect", "batch-report", "noise-scan", "exclude-noise-facts"}
             else config.DEFAULT_NAMESPACE,
         )
         command.add_argument("--root", default="", help="explicit project root")
@@ -114,6 +115,12 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--apply", action="store_true", help="delete; without it only count"
             )
+        if name == "exclude-noise-facts":
+            command.add_argument(
+                "--apply",
+                action="store_true",
+                help="exclude matching facts and revoke their sources (default: preview)",
+            )
     return parser
 
 
@@ -131,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "noise-scan":
         return _noise_scan(path, args)
     try:
-        if args.command == "exclude-injected" and not args.apply:
+        if args.command in {"exclude-injected", "exclude-noise-facts"} and not args.apply:
             conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
         else:
@@ -340,6 +347,8 @@ def _exclude_injected(ledger: LearningLedger, projects: Path, apply: bool) -> di
 
 
 def _run(ledger: LearningLedger, args: argparse.Namespace):
+    if args.command == "exclude-noise-facts":
+        return _exclude_noise_facts(ledger, args)
     if args.command == "status":
         return ledger.status(args.project, args.root or None)
     if args.command == "list":
@@ -415,6 +424,46 @@ def _run(ledger: LearningLedger, args: argparse.Namespace):
             dry_run=not args.apply,
         )
     raise LearningError("unknown operation")
+
+
+def _exclude_noise_facts(ledger: LearningLedger, args: argparse.Namespace) -> dict:
+    from noblivion.learning_extract import is_noise_fact
+    from noblivion.redaction import redact_at_rest
+
+    query = (
+        "SELECT note_id, revision, statement FROM learning_notes "
+        "WHERE status='active' AND category='fact'"
+    )
+    params: list[str] = []
+    if args.project is not None:
+        query += " AND project=?"
+        params.append(args.project)
+    if args.root:
+        query += " AND root=?"
+        params.append(args.root)
+    matches = [
+        row
+        for row in ledger.conn.execute(query + " ORDER BY note_id", params)
+        if is_noise_fact(row["statement"])
+    ]
+    report = {
+        "count": len(matches),
+        "samples": [
+            {"note_id": row["note_id"], "statement": redact_at_rest(row["statement"])[:200]}
+            for row in matches[:20]
+        ],
+    }
+    if args.apply:
+        excluded = 0
+        for row in matches:
+            try:
+                ledger.exclude(row["note_id"], expected_revision=row["revision"])
+            except RevisionConflict:
+                # The note changed since the scan, possibly due to shared evidence.
+                continue
+            excluded += 1
+        report["excluded"] = excluded
+    return report
 
 
 if __name__ == "__main__":

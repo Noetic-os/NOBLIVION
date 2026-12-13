@@ -238,13 +238,15 @@ def compared_notes(provider, count):
 
 
 @pytest.mark.parametrize("count", [20, 60])
-def test_contract_3_job_compares_the_nearest_notes_only(ledger, count):
+def test_current_contract_compares_the_nearest_notes_only(ledger, count):
     seed_notes(ledger, count)
     provider = Provider(new_job(ledger))
     service = Service()
     assert worker(ledger, provider, service).run_once()["status"] == "done"
     stage = job_row(ledger)[4]["semantic"]
-    assert job_row(ledger)[4]["execution_configuration"]["contract"] == 3
+    assert job_row(ledger)[4]["execution_configuration"]["contract"] == (
+        learning_worker.EXTRACTION_CONTRACT
+    )
     assert stage["selection"] == "hybrid"
     for index in ("0", "1", "2"):
         notes = [t for t in stage["nearest"][index] if not t.startswith("candidate:")]

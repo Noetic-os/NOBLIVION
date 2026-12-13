@@ -421,7 +421,7 @@ def test_split_piece_without_eligible_evidence_gets_a_receipt_and_no_call(ledger
     run = LearningWorker(ledger, provider, WorkerSettings(), LIMITS)
     assert run.run_once()["status"] == "done"
     _, _, progress = job_row(ledger)
-    assert progress["execution_configuration"]["contract"] == 3
+    assert progress["execution_configuration"]["contract"] == module.EXTRACTION_CONTRACT
     assert progress["length_splits"] == {"0": [0]}
     # The whole window ends on length, then only the user piece is called.
     assert provider.results == ["length", "success"]

@@ -97,6 +97,7 @@ CONTRACT_TEXT = {
     1: "d36896fdc03a381cefca3212199a2e5afae95d357f5a703085e3c5bf9c392e99",
     2: "2f619bf75a9c87e331d199a63ee244df59cddc739b746a4133fcb6f757f67311",
     3: "ee363ea1c4d8989367e128a760314d0465c671aa9e58bae10bccceb339fe4326",
+    4: "567ba5ab6402e6704c26457d9f72ae5f387b78c2739f8222cbf6e0dd31a543fc",
 }
 
 
@@ -168,7 +169,7 @@ def test_every_configuration_key_is_classified():
 
 def contract_text(version):
     text = [
-        learning_extract.SYSTEM_PROMPT,
+        learning_worker.extraction_prompt(version),
         learning_worker.CONTINUATION_PROMPT,
         learning_worker._FORMAT_RETRY,
         learning_extract.EXTRACTION_SCHEMA,
@@ -197,6 +198,8 @@ def contract_text(version):
             learning_nearest.FALLBACK_SELECTIONS,
             learning_worker.WINDOW_SCALE[3],
         ]
+    if version >= 4:
+        text.append(learning_worker.WINDOW_SCALE[4])
     return hashlib.sha256(json.dumps(text, sort_keys=True).encode()).hexdigest()
 
 
