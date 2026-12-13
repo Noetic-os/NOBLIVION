@@ -727,3 +727,16 @@ def test_drain_keeps_the_running_release_root_over_a_stale_client_file(cfg, tmp_
     monkeypatch.setattr(capture.sys, "argv", ["capture", "--config", str(delivery), "--drain"])
     assert capture.main() == 0
     assert seen[0]["repo_root"] == cfg["repo_root"]
+
+
+def test_claude_meta_user_record_is_not_captured_as_user_text():
+    # Claude Code writes skill bodies and tool guides as isMeta user records (NOBLIVION-288).
+    row = {
+        "type": "user",
+        "isMeta": True,
+        "sourceToolUseID": "guide-id",
+        "message": {"role": "user", "content": [{"type": "text", "text": "Injected guide text."}]},
+    }
+    assert capture.normalized(row, "claude") == []
+    row.pop("isMeta")
+    assert capture.normalized(row, "claude")[0]["role"] == "user"

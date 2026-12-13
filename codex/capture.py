@@ -217,6 +217,9 @@ def normalized(row: dict, client: str) -> list[dict]:
                 "call_id": str(payload.get("call_id") or ""),
             }
         ]
+    if client == "claude" and row.get("isMeta") is True:
+        # Skill bodies and tool guides that Claude Code injects are not user text.
+        return []
     message = payload.get("message", payload)
     if not isinstance(message, dict):
         return []
