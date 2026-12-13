@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 from noblivion import config, db
@@ -33,6 +35,7 @@ def _parser() -> argparse.ArgumentParser:
         "inspect",
         "edit",
         "exclude",
+        "exclude-injected",
         "forget",
         "exclude-source",
         "retry",
@@ -40,6 +43,24 @@ def _parser() -> argparse.ArgumentParser:
         "batch-report",
         "noise-scan",
     ):
+        if name == "exclude-injected":
+            command = commands.add_parser(
+                name,
+                help="find notes learned from injected Claude Code records",
+                description="Preview active notes whose cited user sources came from injected "
+                "Claude Code records. Back up the database before applying. Restore the backup "
+                "to undo the exclusions.",
+            )
+            command.add_argument(
+                "--claude-projects-dir",
+                type=Path,
+                default=Path("~/.claude/projects"),
+                help="Claude Code transcript directory (default: %(default)s)",
+            )
+            command.add_argument(
+                "--apply", action="store_true", help="apply the proposed exclusions"
+            )
+            continue
         command = commands.add_parser(name)
         command.add_argument(
             "--project",
@@ -110,7 +131,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "noise-scan":
         return _noise_scan(path, args)
     try:
-        conn = db.open_db(path, allow_migrate=False)
+        if args.command == "exclude-injected" and not args.apply:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+        else:
+            conn = db.open_db(path, allow_migrate=False)
         try:
             ledger = LearningLedger(conn)
             result = _run(ledger, args)
@@ -193,6 +218,127 @@ def _noise_scan(path: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def _claude_user_text(record: object) -> str:
+    if not isinstance(record, dict) or record.get("type") != "user":
+        return ""
+    message = record.get("message", record)
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+def _transcript_matches(
+    projects: Path, prefixes: dict[str, set[str]]
+) -> dict[str, tuple[set[str], set[str]]]:
+    """Return injected and real user matches for each fully readable session."""
+    if not prefixes or not projects.exists():
+        return {}
+
+    def walk_error(exc: OSError) -> None:
+        raise exc
+
+    paths: dict[str, list[Path]] = defaultdict(list)
+    for folder, _, names in os.walk(projects, onerror=walk_error):
+        for name in names:
+            if name.endswith(".jsonl") and name[:-6] in prefixes:
+                paths[name[:-6]].append(Path(folder) / name)
+
+    matches = {}
+    for session, copies in paths.items():
+        injected: set[str] = set()
+        real: set[str] = set()
+        try:
+            for path in copies:
+                with path.open(encoding="utf-8") as transcript:
+                    for line in transcript:
+                        if not line.strip():
+                            continue
+                        record = json.loads(line)
+                        text = _claude_user_text(record)
+                        if text:
+                            found = injected if record.get("isMeta") is True else real
+                            found.update(
+                                prefix for prefix in prefixes[session] - found if prefix in text
+                            )
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        matches[session] = injected, real
+    return matches
+
+
+def _exclude_injected(ledger: LearningLedger, projects: Path, apply: bool) -> dict:
+    notes = {}
+    citations: dict[str, set[tuple[str, str, str, str]]] = defaultdict(set)
+    for row in ledger.conn.execute(
+        "SELECT n.note_id,n.title,n.revision,s.source_client,s.role,s.session_id,s.content "
+        "FROM learning_notes n LEFT JOIN learning_evidence e USING(note_id) "
+        "LEFT JOIN learning_sources s ON s.id=e.source_id "
+        "WHERE n.status='active' ORDER BY n.note_id"
+    ):
+        note_id = row["note_id"]
+        notes[note_id] = (row["title"], row["revision"])
+        if row["role"] is not None:
+            citations[note_id].add(
+                (row["source_client"], row["role"], row["session_id"], row["content"][:300])
+            )
+
+    candidates = {
+        note_id: sources
+        for note_id, sources in citations.items()
+        if any(client == "claude" and role == "user" for client, role, _, _ in sources)
+    }
+    prefixes: dict[str, set[str]] = defaultdict(set)
+    for sources in candidates.values():
+        for client, _, session, prefix in sources:
+            if client == "claude" and session:
+                session_prefixes = prefixes[session]
+                if prefix:
+                    session_prefixes.add(prefix)
+    matches = _transcript_matches(projects.expanduser(), prefixes)
+
+    proposed = {}
+    unverifiable = []
+    for note_id, sources in candidates.items():
+        note = {"note_id": note_id, "title": notes[note_id][0]}
+        claude_sources = [
+            (role, session, prefix)
+            for client, role, session, prefix in sources
+            if client == "claude"
+        ]
+        other_user = any(client != "claude" and role == "user" for client, role, _, _ in sources)
+        if any(session not in matches for _, session, _ in claude_sources):
+            unverifiable.append(note)
+        elif not other_user and all(
+            prefix not in matches[session][1] and (role != "user" or prefix in matches[session][0])
+            for role, session, prefix in claude_sources
+        ):
+            proposed[note_id] = note
+
+    result = {
+        "dry_run": not apply,
+        "active_notes": len(notes),
+        "proposed_count": len(proposed),
+        "unverifiable_count": len(unverifiable),
+        "proposed": list(proposed.values()),
+        "unverifiable": unverifiable,
+    }
+    if apply:
+        before, after = ledger.exclude_active_notes(
+            {note_id: notes[note_id][1] for note_id in proposed}
+        )
+        result.update(active_before=before, active_after=after)
+    return result
+
+
 def _run(ledger: LearningLedger, args: argparse.Namespace):
     if args.command == "status":
         return ledger.status(args.project, args.root or None)
@@ -246,6 +392,8 @@ def _run(ledger: LearningLedger, args: argparse.Namespace):
         )
     if args.command == "exclude":
         return ledger.exclude(args.note_id)
+    if args.command == "exclude-injected":
+        return _exclude_injected(ledger, args.claude_projects_dir, args.apply)
     if args.command == "forget":
         return ledger.forget(args.note_id)
     if args.command == "exclude-source":

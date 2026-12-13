@@ -2035,27 +2035,57 @@ class LearningLedger:
             ).fetchone()
             if not row:
                 raise LearningError("unknown note")
-            sources = [
-                reference[0]
-                for reference in self.conn.execute(
-                    "SELECT DISTINCT source_id FROM learning_evidence WHERE note_id=?",
-                    (note_id,),
-                )
-            ]
-            affected = self._revoke_sources(sources, forget=False)
-            if row["status"] == "active" and note_id not in affected:
-                self._set_status(row, "excluded")
+            self._exclude_notes([row])
         return {
             "note_id": note_id,
             "status": "excluded" if row["status"] == "active" else row["status"],
         }
 
-    def _revoke_sources(self, source_ids: list[str], *, forget: bool) -> list[str]:
+    def exclude_active_notes(self, revisions: dict[str, int]) -> tuple[int, int]:
+        """Apply a reviewed set in one transaction and keep other active notes."""
+        with db.write_tx(self.conn):
+            count = "SELECT count(*) FROM learning_notes WHERE status='active'"
+            before = self.conn.execute(count).fetchone()[0]
+            rows = []
+            for note_id, revision in revisions.items():
+                row = self.conn.execute(
+                    "SELECT * FROM learning_notes "
+                    "WHERE note_id=? AND revision=? AND status='active'",
+                    (note_id, revision),
+                ).fetchone()
+                if row is None:
+                    raise RevisionConflict("an active note changed during the scan; run it again")
+                rows.append(row)
+            if rows:
+                self._exclude_notes(rows, restrict_to_notes=set(revisions))
+            return before, self.conn.execute(count).fetchone()[0]
+
+    def _exclude_notes(
+        self, rows: list[sqlite3.Row], *, restrict_to_notes: set[str] | None = None
+    ) -> None:
+        sources = {
+            reference[0]
+            for row in rows
+            for reference in self.conn.execute(
+                "SELECT DISTINCT source_id FROM learning_evidence WHERE note_id=?",
+                (row["note_id"],),
+            )
+        }
+        affected = set(
+            self._revoke_sources(sorted(sources), forget=False, restrict_to_notes=restrict_to_notes)
+        )
+        for row in rows:
+            if row["status"] == "active" and row["note_id"] not in affected:
+                self._set_status(row, "excluded")
+
+    def _revoke_sources(
+        self, source_ids: list[str], *, forget: bool, restrict_to_notes: set[str] | None = None
+    ) -> list[str]:
         # Identical source text can be delivered under different transcript IDs.
         # Revoke all copies in the same scope before any queued worker can reuse it.
-        expanded = set(source_ids)
+        expanded = set()
         for source_id in source_ids:
-            expanded.update(
+            copies = {
                 row[0]
                 for row in self.conn.execute(
                     "SELECT copy.id FROM learning_sources original JOIN learning_sources copy "
@@ -2063,7 +2093,20 @@ class LearningLedger:
                     "AND copy.sha256=original.sha256 WHERE original.id=?",
                     (source_id,),
                 )
-            )
+            }
+            copies.add(source_id)
+            if restrict_to_notes is not None and any(
+                row[0] not in restrict_to_notes
+                for copy in copies
+                for row in self.conn.execute(
+                    "SELECT DISTINCT n.note_id FROM learning_evidence e "
+                    "JOIN learning_notes n USING(note_id) "
+                    "WHERE e.source_id=? AND n.status='active'",
+                    (copy,),
+                )
+            ):
+                continue
+            expanded.update(copies)
         source_ids = sorted(expanded)
         from .learning_consolidation import withdraw
 
