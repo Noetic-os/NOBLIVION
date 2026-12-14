@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 from collections import defaultdict
@@ -13,7 +14,7 @@ from pathlib import Path
 
 from noblivion import config, db
 from noblivion.cli_args import join_root
-from noblivion.learning import LearningError, LearningLedger, RevisionConflict
+from noblivion.learning import LearningError, LearningLedger
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -119,7 +120,8 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--apply",
                 action="store_true",
-                help="exclude matching facts and revoke their sources (default: preview)",
+                help="exclude matching facts and protect active notes with shared sources "
+                "(default: preview)",
             )
     return parser
 
@@ -339,7 +341,7 @@ def _exclude_injected(ledger: LearningLedger, projects: Path, apply: bool) -> di
         "unverifiable": unverifiable,
     }
     if apply:
-        before, after = ledger.exclude_active_notes(
+        before, after, _ = ledger.exclude_active_notes(
             {note_id: notes[note_id][1] for note_id in proposed}
         )
         result.update(active_before=before, active_after=after)
@@ -428,7 +430,14 @@ def _run(ledger: LearningLedger, args: argparse.Namespace):
 
 def _exclude_noise_facts(ledger: LearningLedger, args: argparse.Namespace) -> dict:
     from noblivion.learning_extract import is_noise_fact
-    from noblivion.redaction import redact_at_rest
+    from noblivion.redaction import FIELD_TOKEN, contains_secret, redact_at_rest
+
+    def sample_statement(row: sqlite3.Row) -> str:
+        statement = redact_at_rest(row["statement"])
+        # A legacy note can hold a bare token without its field name.
+        if contains_secret(statement) or re.fullmatch(r"[\da-fA-F]{64,}", statement.strip()):
+            return FIELD_TOKEN
+        return statement[:200]
 
     query = (
         "SELECT note_id, revision, statement FROM learning_notes "
@@ -441,29 +450,41 @@ def _exclude_noise_facts(ledger: LearningLedger, args: argparse.Namespace) -> di
     if args.root:
         query += " AND root=?"
         params.append(args.root)
-    matches = [
-        row
-        for row in ledger.conn.execute(query + " ORDER BY note_id", params)
-        if is_noise_fact(row["statement"])
-    ]
-    report = {
+    with db.read_tx(ledger.conn):
+        matches = [
+            row
+            for row in ledger.conn.execute(query + " ORDER BY note_id", params)
+            if is_noise_fact(row["statement"])
+        ]
+        revisions = {row["note_id"]: row["revision"] for row in matches}
+        if not args.apply:
+            collateral = ledger.preview_active_note_exclusion(set(revisions))
+
+    report = {}
+    if args.apply:
+        before, after, collateral = ledger.exclude_active_notes(revisions)
+        report.update(
+            excluded=before - after,
+            active_before=before,
+            active_after=after,
+            protected_count=len(collateral),
+        )
+    return {
         "count": len(matches),
         "samples": [
-            {"note_id": row["note_id"], "statement": redact_at_rest(row["statement"])[:200]}
-            for row in matches[:20]
+            {"note_id": row["note_id"], "statement": sample_statement(row)} for row in matches[:20]
         ],
+        "collateral_count": len(collateral),
+        "collateral_samples": [
+            {
+                "note_id": row["note_id"],
+                "category": row["category"],
+                "statement": sample_statement(row),
+            }
+            for row in collateral
+        ],
+        **report,
     }
-    if args.apply:
-        excluded = 0
-        for row in matches:
-            try:
-                ledger.exclude(row["note_id"], expected_revision=row["revision"])
-            except RevisionConflict:
-                # The note changed since the scan, possibly due to shared evidence.
-                continue
-            excluded += 1
-        report["excluded"] = excluded
-    return report
 
 
 if __name__ == "__main__":

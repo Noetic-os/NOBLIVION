@@ -2,6 +2,7 @@
 """Check fact admission and bulk exclusion with fictional transcript text."""
 
 import json
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -92,9 +93,11 @@ def test_ledger_rejects_a_noise_fact_from_saved_work(tmp_path):
         assert ledger.current_notes("test", "sample-project") == []
 
 
-def test_exclude_noise_facts_previews_and_uses_ledger(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("secret", ["password: fake-example-secret", "0123456789abcdef" * 4])
+def test_exclude_noise_facts_previews_and_uses_ledger(tmp_path, capsys, monkeypatch, secret):
     path = tmp_path / "test.db"
     args = ["--database", str(path), "exclude-noise-facts"]
+    long_statement = USEFUL[1] + " Details apply to each release." * 8
     with closing(db.open_db(path, create=True)) as conn:
         ledger = LearningLedger(conn)
         payload = batch(text=USEFUL[0])
@@ -102,6 +105,8 @@ def test_exclude_noise_facts_previews_and_uses_ledger(tmp_path, capsys, monkeypa
         job = ledger.claim("worker")
         seed = decision(payload) | {"category": "fact", "scope": "project"}
         note_id = ledger.finish(job["id"], job["lease_token"], [seed])[0]["note_id"]
+        ledger.capture_batch(batch(2, USEFUL[1]))
+        ledger.capture_batch(batch(3, USEFUL[0], session="another-session"))
         # Simulate a fact stored before the gate, with a real source and outbox entry.
         with db.write_tx(conn):
             conn.execute(
@@ -115,27 +120,73 @@ def test_exclude_noise_facts_previews_and_uses_ledger(tmp_path, capsys, monkeypa
                     (key, key, key, status, category, statement, note_id)
                     for key, status, category, statement in (
                         *[(f"noise-{i}", "active", "fact", NOISE[1]) for i in range(21)],
-                        ("useful", "active", "fact", USEFUL[1]),
-                        ("workflow", "active", "workflow", NOISE[0]),
+                        ("useful", "active", "fact", long_statement),
+                        ("workflow", "active", "workflow", secret),
                         ("excluded", "excluded", "fact", NOISE[0]),
                     )
                 ],
             )
+            conn.executemany(
+                "INSERT INTO learning_evidence SELECT ?,revision,?,source_hash,start,end,quote "
+                "FROM learning_evidence WHERE note_id=?",
+                [
+                    ("useful", "source-3", note_id),
+                    ("workflow", "source-1", note_id),
+                    ("noise-0", "source-1", note_id),
+                    ("excluded", "source-3", note_id),
+                ],
+            )
+            conn.execute(
+                "INSERT INTO learning_evidence SELECT 'noise-0',1,id,sha256,0,length(content),"
+                "content FROM learning_sources WHERE id='source-2'"
+            )
+
+        connect = sqlite3.connect
+
+        def connect_read_only(database, *, uri):
+            assert uri and database == path.as_uri() + "?mode=ro"
+            return connect(database, uri=uri)
 
         with monkeypatch.context() as patch:
             patch.setattr(db, "open_db", lambda *a, **k: pytest.fail("dry run must open read-only"))
+            patch.setattr(sqlite3, "connect", connect_read_only)
             assert learning_cli.main(args) == 0
         preview = json.loads(capsys.readouterr().out)
         assert preview["count"] == 22
         assert len(preview["samples"]) == 20
         assert all(sample["statement"] in NOISE for sample in preview["samples"])
+        assert preview["collateral_count"] == 2
+        assert preview["collateral_samples"] == [
+            {"note_id": "useful", "category": "fact", "statement": long_statement[:200]},
+            {"note_id": "workflow", "category": "workflow", "statement": "[REDACTED]"},
+        ]
         assert ledger.inspect(note_id)["status"] == "active"
-        assert conn.execute("SELECT status FROM learning_sources").fetchone()[0] == "eligible"
+
+        conn.execute(
+            "CREATE TRIGGER lose_collateral AFTER UPDATE OF status ON learning_notes "
+            "WHEN NEW.note_id='noise-0' BEGIN "
+            "UPDATE learning_notes SET status='excluded' WHERE note_id='useful'; END"
+        )
+        assert learning_cli.main([*args, "--apply"]) == 1
+        assert "could not protect active notes: useful" in capsys.readouterr().err
+        assert ledger.inspect("noise-0")["status"] == ledger.inspect("useful")["status"] == "active"
+        conn.execute("DROP TRIGGER lose_collateral")
 
         assert learning_cli.main([*args, "--apply"]) == 0
-        assert json.loads(capsys.readouterr().out)["excluded"] == 22
+        applied = json.loads(capsys.readouterr().out)
+        assert (applied["active_before"], applied["active_after"], applied["excluded"]) == (
+            24,
+            2,
+            22,
+        )
+        assert applied["protected_count"] == applied["collateral_count"] == 2
+        assert applied["collateral_samples"] == preview["collateral_samples"]
         assert ledger.inspect(note_id)["status"] == "excluded"
-        assert conn.execute("SELECT status FROM learning_sources").fetchone()[0] == "excluded"
+        assert dict(conn.execute("SELECT id,status FROM learning_sources")) == {
+            "source-1": "eligible",
+            "source-2": "excluded",
+            "source-3": "eligible",
+        }
         assert (
             conn.execute(
                 "SELECT operation FROM learning_outbox WHERE note_id=?", (note_id,)

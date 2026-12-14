@@ -16,7 +16,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -2048,7 +2048,7 @@ class LearningLedger:
             "status": "excluded" if row["status"] == "active" else row["status"],
         }
 
-    def exclude_active_notes(self, revisions: dict[str, int]) -> tuple[int, int]:
+    def exclude_active_notes(self, revisions: dict[str, int]) -> tuple[int, int, list[sqlite3.Row]]:
         """Apply a reviewed set in one transaction and keep other active notes."""
         with db.write_tx(self.conn):
             count = "SELECT count(*) FROM learning_notes WHERE status='active'"
@@ -2063,35 +2063,56 @@ class LearningLedger:
                 if row is None:
                     raise RevisionConflict("an active note changed during the scan; run it again")
                 rows.append(row)
-            if rows:
-                self._exclude_notes(rows, restrict_to_notes=set(revisions))
-            return before, self.conn.execute(count).fetchone()[0]
+            collateral = self._exclude_notes(rows, restrict_to_notes=set(revisions)) if rows else []
+            unprotected = [
+                row["note_id"]
+                for row in collateral
+                if not self.conn.execute(
+                    "SELECT 1 FROM learning_notes WHERE note_id=? AND status='active'",
+                    (row["note_id"],),
+                ).fetchone()
+            ]
+            if unprotected:
+                raise LearningError("could not protect active notes: " + ", ".join(unprotected))
+            return before, self.conn.execute(count).fetchone()[0], collateral
+
+    def preview_active_note_exclusion(self, note_ids: set[str]) -> list[sqlite3.Row]:
+        """List the other active notes that share the sources of this set."""
+        _, collateral = self._source_revocation_plan(self._note_source_ids(note_ids), note_ids)
+        return collateral
+
+    def _note_source_ids(self, note_ids: Iterable[str]) -> set[str]:
+        return {
+            reference[0]
+            for note_id in note_ids
+            for reference in self.conn.execute(
+                "SELECT DISTINCT source_id FROM learning_evidence WHERE note_id=?", (note_id,)
+            )
+        }
 
     def _exclude_notes(
         self, rows: list[sqlite3.Row], *, restrict_to_notes: set[str] | None = None
-    ) -> None:
-        sources = {
-            reference[0]
-            for row in rows
-            for reference in self.conn.execute(
-                "SELECT DISTINCT source_id FROM learning_evidence WHERE note_id=?",
-                (row["note_id"],),
-            )
-        }
-        affected = set(
-            self._revoke_sources(sorted(sources), forget=False, restrict_to_notes=restrict_to_notes)
+    ) -> list[sqlite3.Row]:
+        sources = self._note_source_ids(row["note_id"] for row in rows)
+        affected, collateral = self._revoke_sources(
+            sources, forget=False, restrict_to_notes=restrict_to_notes
         )
+        affected = set(affected)
         for row in rows:
             if row["status"] == "active" and row["note_id"] not in affected:
                 self._set_status(row, "excluded")
+        return collateral
 
-    def _revoke_sources(
-        self, source_ids: list[str], *, forget: bool, restrict_to_notes: set[str] | None = None
-    ) -> list[str]:
+    def _source_revocation_plan(
+        self, source_ids: Iterable[str], restrict_to_notes: set[str] | None
+    ) -> tuple[list[str], list[sqlite3.Row]]:
         # Identical source text can be delivered under different transcript IDs.
         # Revoke all copies in the same scope before any queued worker can reuse it.
         expanded = set()
+        collateral = {}
         for source_id in source_ids:
+            if source_id in expanded:
+                continue
             copies = {
                 row[0]
                 for row in self.conn.execute(
@@ -2102,19 +2123,28 @@ class LearningLedger:
                 )
             }
             copies.add(source_id)
-            if restrict_to_notes is not None and any(
-                row[0] not in restrict_to_notes
-                for copy in copies
-                for row in self.conn.execute(
-                    "SELECT DISTINCT n.note_id FROM learning_evidence e "
-                    "JOIN learning_notes n USING(note_id) "
-                    "WHERE e.source_id=? AND n.status='active'",
-                    (copy,),
-                )
-            ):
-                continue
+            if restrict_to_notes is not None:
+                shared = {
+                    row["note_id"]: row
+                    for copy in copies
+                    for row in self.conn.execute(
+                        "SELECT DISTINCT n.note_id,n.category,n.statement FROM learning_evidence e "
+                        "JOIN learning_notes n USING(note_id) "
+                        "WHERE e.source_id=? AND n.status='active'",
+                        (copy,),
+                    )
+                    if row["note_id"] not in restrict_to_notes
+                }
+                if shared:
+                    collateral.update(shared)
+                    continue
             expanded.update(copies)
-        source_ids = sorted(expanded)
+        return sorted(expanded), [collateral[note_id] for note_id in sorted(collateral)]
+
+    def _revoke_sources(
+        self, source_ids: Iterable[str], *, forget: bool, restrict_to_notes: set[str] | None = None
+    ) -> tuple[list[str], list[sqlite3.Row]]:
+        source_ids, collateral = self._source_revocation_plan(source_ids, restrict_to_notes)
         from .learning_consolidation import withdraw
 
         withdraw(self, source_ids=source_ids, forget=forget)
@@ -2163,7 +2193,7 @@ class LearningLedger:
             if forget:
                 self._erase_note(note_id)
         self._expire_reservations()
-        return sorted(affected)
+        return sorted(affected), collateral
 
     def exclude_source(self, source_id: str) -> dict[str, Any]:
         with db.write_tx(self.conn):
@@ -2171,7 +2201,7 @@ class LearningLedger:
                 "SELECT 1 FROM learning_sources WHERE id=?", (source_id,)
             ).fetchone():
                 raise LearningError("unknown source")
-            affected = self._revoke_sources([source_id], forget=False)
+            affected, _ = self._revoke_sources([source_id], forget=False)
         return {"source_id": source_id, "excluded_notes": affected}
 
     def _erase_note(self, note_id: str) -> None:
@@ -2211,7 +2241,7 @@ class LearningLedger:
                     "SELECT DISTINCT source_id FROM learning_evidence WHERE note_id=?", (note_id,)
                 )
             ]
-            affected = self._revoke_sources(sources, forget=True)
+            affected, _ = self._revoke_sources(sources, forget=True)
             if note_id not in affected:
                 if row["status"] != "forgotten":
                     self._set_status(row, "forgotten")
