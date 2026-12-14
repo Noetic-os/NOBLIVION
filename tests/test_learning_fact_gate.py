@@ -246,3 +246,13 @@ def test_exclude_noise_facts_previews_and_uses_ledger(tmp_path, capsys, monkeypa
         ] == ["useful", "workflow"]
         assert learning_cli.main([*args, "--apply"]) == 0
         assert json.loads(capsys.readouterr().out)["excluded"] == 0
+
+
+def test_fact_gate_parses_code_without_warnings():
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        is_noise_fact("x = 1if True else 2")
+        is_noise_fact('pattern = "\\d+"')
+    assert caught == []

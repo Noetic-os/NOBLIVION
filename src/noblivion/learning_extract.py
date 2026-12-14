@@ -11,6 +11,7 @@ import ast
 import hashlib
 import json
 import re
+import warnings
 from datetime import date, datetime
 
 from .redaction import contains_secret as contains_secret
@@ -141,7 +142,10 @@ def _is_code_fragment(statement: str) -> bool:
     if any(line.lstrip().startswith("#") for line in statement.splitlines()):
         return False
     try:
-        body = ast.parse(statement).body
+        # Text such as "1if" or "\d" makes the parser write a warning.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            body = ast.parse(statement).body
     except (SyntaxError, ValueError, RecursionError):
         return False
     code = (
