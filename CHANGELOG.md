@@ -10,6 +10,8 @@ All notable changes to NOBLIVION. The format follows
 
 - `noblivion learning exclude-noise-facts` shows other active notes that share sources with matching facts. Apply keeps those notes active and reports active note counts before and after cleanup (NOBLIVION-289).
 
+- Learning skips more raw fact fragments, including bare paths, code fragments, test totals, diagnostic lines, and one-time check results. New extraction jobs use the expanded gate and prompt. Started extraction jobs keep their saved contract (NOBLIVION-289).
+
 ## 0.1.51 - 2026-12-14
 
 - `noblivion learning exclude-injected` previews active notes learned from injected Claude Code records and excludes them with `--apply`. Back up the database before applying (NOBLIVION-288).

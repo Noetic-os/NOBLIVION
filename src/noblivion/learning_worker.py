@@ -35,7 +35,9 @@ from .learning import (
 from .learning_context import dependent_decisions, isolate_notes, secret_in_text
 from .learning_extract import (
     EXTRACTION_SCHEMA,
+    FACT_GATE_CONTRACT,
     FACT_PROMPT,
+    FACT_PROMPT_ROUND_2,
     RESPONSE_FAILURES,
     SEMANTIC_PROMPT,
     SEMANTIC_SCHEMA,
@@ -411,7 +413,8 @@ def piece_leaves(splits, slot: int = 0):
 
 
 def extraction_prompt(contract: int) -> str:
-    return SYSTEM_PROMPT + FACT_PROMPT if contract >= 4 else SYSTEM_PROMPT
+    prompt = SYSTEM_PROMPT + FACT_PROMPT if contract >= 4 else SYSTEM_PROMPT
+    return prompt + FACT_PROMPT_ROUND_2 if contract >= FACT_GATE_CONTRACT else prompt
 
 
 def extraction_messages(piece, existing, returned, continuation, *, contract: int) -> list[dict]:
@@ -593,18 +596,19 @@ REQUEST_PROVIDER = ("provider_type", "endpoint", "model", "reasoning_effort")
 # full comparison. Over its task bound with no comparison in the current stage,
 # it also takes the nearest selection instead of failing (LearningWorker._bound_stage).
 # NOBLIVION-289: version 4 tightens the definition of a fact in the prompt.
-EXTRACTION_CONTRACT = 4
+# Version 5 extends the fact gate and asks for the useful details around an error.
+EXTRACTION_CONTRACT = FACT_GATE_CONTRACT
 # Releases up to 0.1.24 stored no contract. Their contract is version 1.
 LEGACY_EXTRACTION_CONTRACT = 1
 # Every version this worker can run. A started job continues under its own one.
-SUPPORTED_CONTRACTS = (1, 2, 3, 4)
+SUPPORTED_CONTRACTS = (1, 2, 3, 4, FACT_GATE_CONTRACT)
 # The first version that always compares with the nearest targets only.
 NEAREST_CONTRACT = 3
 # Consolidation and draft jobs use only version 1 text, which version 2 keeps
 # unchanged. They freeze version 1, so their started stages keep matching.
 DERIVATION_CONTRACT = 1
 # Characters per window are window_chars times this factor.
-WINDOW_SCALE = {1: 1, 2: 2, 3: 2, 4: 2}
+WINDOW_SCALE = {1: 1, 2: 2, 3: 2, 4: 2, FACT_GATE_CONTRACT: 2}
 # The exact configuration shape frozen by releases up to 0.1.24.
 LEGACY_SETTINGS = (
     "max_attempts",
@@ -1619,6 +1623,7 @@ class LearningWorker:
 
         cfg = self.settings
         piece = window_piece(window, slot)
+        contract = job.get("contract", LEGACY_EXTRACTION_CONTRACT)
         # Slot 0 keeps the cursor and step names of releases before the split.
         continuation = state.get("next_continuation", 0) if slot == 0 else 0
         while True:
@@ -1634,11 +1639,7 @@ class LearningWorker:
             if receipt is None:
                 if pages.count() >= cfg.max_pages:
                     raise CoverageExhausted("extraction page limit reached; coverage incomplete")
-                if (
-                    continuation == 0
-                    and job.get("contract", LEGACY_EXTRACTION_CONTRACT) >= 2
-                    and not learnable_window(piece)
-                ):
+                if continuation == 0 and contract >= 2 and not learnable_window(piece):
                     # No part of this piece can hold accepted evidence, so a model
                     # call cannot add a note. The receipt still covers the piece.
                     pages.save(
@@ -1662,13 +1663,18 @@ class LearningWorker:
                     existing,
                     [d["statement"] for d in previous],
                     continuation,
-                    contract=job.get("contract", LEGACY_EXTRACTION_CONTRACT),
+                    contract=contract,
                 )
                 try:
                     outcome = self._validated_call(
                         job,
                         messages,
-                        lambda raw: validate_extraction(raw, sources, existing),
+                        lambda raw: validate_extraction(
+                            raw,
+                            sources,
+                            existing,
+                            extended_fact_gate=contract >= FACT_GATE_CONTRACT,
+                        ),
                         state,
                         step,
                         EXTRACTION_SCHEMA,

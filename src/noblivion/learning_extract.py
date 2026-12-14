@@ -88,19 +88,122 @@ _FACT_NOISE = tuple(
     )
 )
 
+# Round 2 matches whole artifacts. Match a multiline listing only when every
+# line matches, since output can be followed by a useful explanation.
+FACT_GATE_CONTRACT = 5
+_FILE = r"[\w.-]*\.[a-zA-Z][\w-]*"
+_PATH = rf"(?:~/|/)?(?:[\w.-]+/)*{_FILE}|(?:~/|/)?(?:[\w.-]+/)+[\w.-]*|/[\w.-]+"
+_BARE_PATH = re.compile(rf"{_PATH}|README|LICENSE|CHANGELOG|CONTRIBUTING|Makefile")
+_DIAGNOSTIC = (
+    r"(?:[\w.]*[A-Z]\w*(?:Error|Exception)|(?i:error|fatal\ error|warning|fatal)):\s+[^\n]+"
+)
+_FACT_OUTPUT_LINE = re.compile(
+    rf"""(?x)
+    (?:[^\s:]+:(?:\d+(?::\d+)?:)?\s+)?{_DIAGNOSTIC}
+    | \d+\s+E\s+{_DIAGNOSTIC}
+    | [^\s:]+:\s+[^\n]+:\s+\[Errno\ \d+\]\s+[^\n]+
+    | dial\s+(?:tcp|udp|unix)\w*:\s+[^\n]+
+    | (?:FAILED|ERROR)\s+(?:{_PATH})(?:::[\w.\[\]-]+)+(?:\s+-\s+[^\n]+)?
+    | "[\w.-]+"\s*:\s*(?:"[^"\n]*"|true|false|null|-?\d+(?:\.\d+)?),?
+    | \#\#\s+\S+\.\.\.\S+(?:\s+\[[^\n]+\])?
+    | Deleted\ branch\ \S+\ \(was\ {_COMMIT_HASH}\)\.?
+    | (?:\d+\s+)?(?:MERGED|CLOSED|DEPLOYED)(?:\s+both:)?(?:\s+{_COMMIT_HASH})+
+    | (?:LIVE|DEPLOYED):(?:\s+[\w.-]+={_COMMIT_HASH})+
+    | [\w.-]+:\ applied\ '[^'\n]+'\ to\ (?-x:{_PR})\ on\ head\ {_COMMIT_HASH}\.?
+    | [\w.-]+:\ gate\ passed\ [—–-]\ merging\ (?-x:{_PR})\ in\ \S+\ at\ {_COMMIT_HASH}\.?
+    | (?:PR|Pull\ request)\ \#?\d+\ (?:is\ |was\ )?merged\ as\ (?:squash\ )?
+      (?:commit\ )?`?{_COMMIT_HASH}`?\.?
+    | (?:{_PATH})\s+{_COMMIT_HASH}\s+\[[^\n]+\]
+    | [\w.-]+\s+{_COMMIT_HASH}(?:\s+\[[^\n]+\])?
+    | (?:BLOCKING|REQUIRED|OPTIONAL)\s+.+?\s+[—–-]\s+
+      (?:QUEUED|IN_PROGRESS|PENDING|SKIPPED|SUCCESS|FAILURE|STALE)(?:\s+\([^\n]*\))?
+    | \$(?:\ |\t)+[^\n]+
+    | (?:if|for|while|until)\s+[^\n]+;\s*(?:then|do)
+    | Waiting\ for\ \d+\ (?:pending\ )?(?:checks?|jobs?|tests?)\.
+      (?:\ This\ takes\ \d+(?:\ to\ \d+)?\ (?:seconds?|minutes?|hours?)\.)?
+    """
+)
+_EXTENDED_TEST_COUNT = rf"(?:{_TEST_COUNT}|\d[\d,]*\s+subtests?\s+(?:passed|failed|skipped))"
+_TEST_SUMMARY = re.compile(
+    rf"=*[ \t]*{_EXTENDED_TEST_COUNT}(?:[,;]\s*{_EXTENDED_TEST_COUNT})*"
+    r"(?:\s+in\s+\d+(?:\.\d+)?s(?:\s+\([\d:]+\))?)?"
+    r"(?:;\s+zero\s+(?:failures?|errors?|skips?)(?:,\s*(?:failures?|errors?|skips?))*"
+    r"(?:\s+or\s+(?:failures?|errors?|skips?))?)?[ \t=.]*"
+)
+_SQL_DDL = re.compile(r"(?s)(?:ALTER|CREATE|DROP)\s+(?:TABLE|INDEX|VIEW)\s+\w.+;")
+_CODE_FENCE = re.compile(r"```[\w+-]*[ \t]*\n(.+)\n```", re.S)
+_NUMBERED_LINE = re.compile(r"\d+:\s+\S.*")
 
-def is_noise_fact(statement: str) -> bool:
+
+def _is_code_fragment(statement: str) -> bool:
+    if _SQL_DDL.fullmatch(statement):
+        return True
+    if any(line.lstrip().startswith("#") for line in statement.splitlines()):
+        return False
+    try:
+        body = ast.parse(statement).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    code = (
+        ast.AsyncFor,
+        ast.AsyncFunctionDef,
+        ast.AsyncWith,
+        ast.ClassDef,
+        ast.For,
+        ast.FunctionDef,
+        ast.If,
+        ast.Import,
+        ast.ImportFrom,
+        ast.Raise,
+        ast.Return,
+        ast.Try,
+        ast.While,
+        ast.With,
+    )
+    # Keep a setting such as PORT = 8443. A call or comprehension on the
+    # right side identifies an implementation fragment.
+    expressions = (ast.Call, ast.DictComp, ast.ListComp, ast.SetComp, ast.GeneratorExp)
+    return bool(body) and all(
+        isinstance(node, code)
+        or (isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, expressions))
+        for node in body
+    )
+
+
+def _is_fact_output_line(line: str) -> bool:
+    return bool(
+        _BARE_PATH.fullmatch(line.strip("`"))
+        or _FACT_OUTPUT_LINE.fullmatch(line)
+        or any(pattern.fullmatch(line) for pattern in _FACT_NOISE)
+        or (line.startswith(("{", "[")) and is_noise_statement(line))
+    )
+
+
+def is_noise_fact(statement: str, *, extended: bool = True) -> bool:
     """Recognize whole statements with a strong transcript artifact marker."""
     statement = statement.strip()
+    original = statement
     if statement.startswith("`") and statement.endswith("`"):
         statement = statement.strip("`").strip()
-    return any(pattern.fullmatch(statement) for pattern in _FACT_NOISE)
+    if any(pattern.fullmatch(statement) for pattern in _FACT_NOISE):
+        return True
+    if not extended:
+        return False
+    fence = _CODE_FENCE.fullmatch(original)
+    if fence:
+        statement = fence[1].strip()
+    if _TEST_SUMMARY.fullmatch(statement) or _is_code_fragment(statement):
+        return True
+    lines = [line.strip() for line in statement.splitlines() if line.strip()]
+    if len(lines) > 1 and all(_NUMBERED_LINE.fullmatch(line) for line in lines):
+        return True
+    return bool(lines) and all(_is_fact_output_line(line) for line in lines)
 
 
-def is_noise_note(note: dict) -> bool:
+def is_noise_note(note: dict, *, extended_fact_gate: bool = True) -> bool:
     """A stored note that the admission check would now refuse (proven_fix is exempt)."""
     category, statement = note.get("category"), note.get("statement", "")
-    return (category == "fact" and is_noise_fact(statement)) or (
+    return (category == "fact" and is_noise_fact(statement, extended=extended_fact_gate)) or (
         category != "proven_fix" and is_noise_statement(statement)
     )
 
@@ -465,7 +568,9 @@ class ResponseRejected(ValidationError):
         self.accepted = accepted
 
 
-def validate_extraction(raw: str, sources: list[dict], existing_notes=()) -> dict:
+def validate_extraction(
+    raw: str, sources: list[dict], existing_notes=(), *, extended_fact_gate: bool = True
+) -> dict:
     """Validate each candidate alone; drop one that fails only a CANDIDATE_FAILURES check.
 
     Returns the accepted decisions, the number of raw proposals (saturation counts
@@ -486,7 +591,11 @@ def validate_extraction(raw: str, sources: list[dict], existing_notes=()) -> dic
             message, dropped = str(exc), False
         else:
             try:
-                accepted.append(_candidate(candidate, lookup, existing, ids))
+                accepted.append(
+                    _candidate(
+                        candidate, lookup, existing, ids, extended_fact_gate=extended_fact_gate
+                    )
+                )
                 continue
             except ValidationError as exc:
                 message = str(exc)
@@ -675,7 +784,14 @@ def _shape(candidate) -> None:
             raise ValidationError("invalid text field")
 
 
-def _candidate(candidate, lookup: dict[str, dict], existing: list, ids: dict) -> dict:
+def _candidate(
+    candidate,
+    lookup: dict[str, dict],
+    existing: list,
+    ids: dict,
+    *,
+    extended_fact_gate: bool = True,
+) -> dict:
     _shape(candidate)
     action, category = candidate["action"], candidate["category"]
     key = _text(candidate["logical_key"], 160)
@@ -702,7 +818,7 @@ def _candidate(candidate, lookup: dict[str, dict], existing: list, ids: dict) ->
         raise ValidationError("general scope requires explicit cross-project evidence")
     if statement.rstrip().endswith("?"):
         raise ValidationError("a question is not a durable assertion")
-    if is_noise_note(candidate):
+    if is_noise_note(candidate, extended_fact_gate=extended_fact_gate):
         raise ValidationError("statement is operational noise")
     roles = {lookup[str(e["source_id"])]["role"] for e in primary}
     if category in {"preference", "workflow", "decision"}:
@@ -868,6 +984,12 @@ turn one project observation into a universal rule.
 FACT_PROMPT = """A fact is a lasting project detail that can guide a later session.
 Do not treat raw test totals, code signatures, docstring fragments, commit
 titles, review verdicts for one revision, merge status, or raw errors as facts.
+"""
+FACT_PROMPT_ROUND_2 = """Skip bare file names, path listings, code fragments, and one-time command
+or check results. A useful fact identifies what it applies to and states a
+rule, condition, behavior, or other detail that can guide later work. When an
+error has an explanation or a reusable workaround in the source, quote the
+explanation or workaround with enough text to identify when it applies.
 """
 
 

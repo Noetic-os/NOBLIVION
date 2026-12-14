@@ -98,6 +98,7 @@ CONTRACT_TEXT = {
     2: "2f619bf75a9c87e331d199a63ee244df59cddc739b746a4133fcb6f757f67311",
     3: "ee363ea1c4d8989367e128a760314d0465c671aa9e58bae10bccceb339fe4326",
     4: "567ba5ab6402e6704c26457d9f72ae5f387b78c2739f8222cbf6e0dd31a543fc",
+    5: "b66387b5668f659be6517c0c260b66afe42e698b09b83c10f35ca6871b4e9542",
 }
 
 
@@ -200,6 +201,8 @@ def contract_text(version):
         ]
     if version >= 4:
         text.append(learning_worker.WINDOW_SCALE[4])
+    if version >= 5:
+        text.append(learning_worker.WINDOW_SCALE[5])
     return hashlib.sha256(json.dumps(text, sort_keys=True).encode()).hexdigest()
 
 

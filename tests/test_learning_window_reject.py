@@ -189,11 +189,11 @@ def test_a_rejected_reply_stores_nothing_and_the_job_goes_on(ledger, monkeypatch
     if failure == "evidence span mismatch":
         original = learning_worker.validate_extraction
 
-        def validate(raw, sources, existing=()):
+        def validate(raw, sources, existing=(), **kwargs):
             if any(c["evidence"][0]["source_id"] == "s1" for c in json.loads(raw)["candidates"]):
                 mismatch = {"class": failure, "sources": ["s1"]}
                 raise ResponseRejected(failure, [mismatch], proposed=2, accepted=1)
-            return original(raw, sources, existing)
+            return original(raw, sources, existing, **kwargs)
 
         monkeypatch.setattr(learning_worker, "validate_extraction", validate)
     provider = WindowProvider(unsafe_reply(failure))
@@ -370,7 +370,7 @@ def test_a_schema_or_unclassified_rejection_still_fails_the_job(ledger, monkeypa
     capture_two_windows(ledger)
     if unclassified:
 
-        def validate(raw, sources, existing=()):
+        def validate(*args, **kwargs):
             raise ResponseRejected("a failure in no class", [], proposed=1, accepted=0)
 
         monkeypatch.setattr(learning_worker, "validate_extraction", validate)

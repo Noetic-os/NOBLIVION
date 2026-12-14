@@ -23,7 +23,7 @@ from typing import Any
 
 from noblivion import db, learning_batch, learning_ranges
 
-from .learning_extract import is_noise_fact, is_noise_note
+from .learning_extract import FACT_GATE_CONTRACT, is_noise_fact, is_noise_note
 from .learning_values import LearningError as LearningError
 from .learning_values import SemanticSnapshotChanged as SemanticSnapshotChanged
 from .learning_values import canonical_json, text_hash, validate_safe_text, validate_text
@@ -1597,12 +1597,18 @@ class LearningLedger:
             )
         return validated
 
-    def _validate_decision(self, decision: dict[str, Any], job: sqlite3.Row) -> dict[str, Any]:
+    def _validate_decision(
+        self,
+        decision: dict[str, Any],
+        job: sqlite3.Row,
+        progress: dict,
+        *,
+        extended_fact_gate: bool,
+    ) -> dict[str, Any]:
         action = decision.get("action")
         if action not in {"add", "unchanged", "update", "supersede", "conflict", "reject"}:
             raise LearningError("invalid reconciliation action")
         if action == "add":
-            progress = json.loads(job["progress"])
             snapshot = decision.get("semantic_snapshot")
             if "semantic" in progress and snapshot is None:
                 raise SemanticSnapshotChanged("automatic addition lacks semantic snapshot")
@@ -1667,8 +1673,8 @@ class LearningLedger:
             for ref in result["evidence"]
         ):
             raise LearningError("fact requires user or tool evidence")
-        if category == "fact" and is_noise_fact(statement):
-            # A resumed job can still carry decisions saved before the extraction check.
+        if category == "fact" and is_noise_fact(statement, extended=extended_fact_gate):
+            # Saved decisions must pass the fact gate of their extraction contract.
             return {"action": "reject", "reason": "statement is operational noise"}
         if result["scope"] == "general" and category not in {"preference", "workflow"}:
             raise LearningError("only user preferences and workflows may have general scope")
@@ -1698,7 +1704,18 @@ class LearningLedger:
             raise LearningError("invalid decision count")
         with db.write_tx(self.conn):
             job = self.validate_lease(job_id, lease_token)
-            validated = [self._validate_decision(item, job) for item in decisions]
+            progress = json.loads(job["progress"])
+            configuration = (
+                progress.get("execution_configuration") or progress.get("call_configuration") or {}
+            )
+            frozen = "execution_fingerprint" in progress or "fingerprint" in progress
+            extended_fact_gate = (
+                not frozen or configuration.get("contract", 1) >= FACT_GATE_CONTRACT
+            )
+            validated = [
+                self._validate_decision(item, job, progress, extended_fact_gate=extended_fact_gate)
+                for item in decisions
+            ]
             results = [self._reconcile(item, job) for item in validated]
             self.conn.execute(
                 "UPDATE learning_jobs SET status='done',lease_token=NULL,lease_owner=NULL,"

@@ -9,7 +9,7 @@ import pytest
 
 from noblivion import db, learning_cli
 from noblivion.learning import LearningLedger
-from noblivion.learning_extract import is_noise_fact, validate_extraction
+from noblivion.learning_extract import FACT_GATE_CONTRACT, is_noise_fact, validate_extraction
 from test_learning import batch, decision
 from test_learning_extract import proposal, response, source
 
@@ -34,6 +34,23 @@ NOISE = [
     "PR 72 is merged (da89f12c)",
     "ValueError: invalid field count",
     "/bin/bash: line 1: sample.txt: No such file or directory",
+    "`settings.toml`",
+    "/opt/sample/current/reader",
+    "`assets/colors.json`\n`assets/icons`",
+    "parser.cfg:18:4: error: invalid entry",
+    "reader: cannot read 'missing.ini': [Errno 2] No such file or directory",
+    "FAILED tests/test_reader.py::test_empty_input - missing fixture",
+    "20 passed, 1 subtest failed in 0.30s",
+    "12 passed; zero failures, errors or skips.",
+    '```\nrows = load_rows("entries.csv")\n```',
+    "with open_input() as stream:\n    return read_rows(stream)",
+    "for item in a b c; do",
+    "ALTER TABLE readings\n    ADD COLUMN recorded_at TEXT;",
+    "## feature/index...upstream/main [behind 4]",
+    "CLOSED 42ac7f91",
+    "LIVE: reader=12ac7f91 writer=12ac7f91",
+    "BLOCKING  type check — IN_PROGRESS\nOPTIONAL  import check — QUEUED",
+    '"compact": false',
 ]
 
 USEFUL = [
@@ -46,6 +63,14 @@ USEFUL = [
     "PR #72 is merged by a bot once both checks pass.",
     "The documentation says to use a loopback port.",
     "1000000 records fit in one segment.",
+    "The daemon reads `settings.toml` on startup.",
+    "PORT = 8443",
+    "Host primary\nHost backup",
+    "Primary\nx86_64",
+    "8 failed in 2s\nCheck the fixture path when the suite runs outside the project root.",
+    "62:  The config still reads the old key, so a migration must retain it.",
+    "# Keep one pool per worker because a fork cannot share an open connection.\npool = connect()",
+    "If the change is merged, a scheduled job rebuilds the index.",
 ]
 
 
@@ -59,8 +84,9 @@ def test_fact_gate_keeps_useful_statements(statement):
     assert not is_noise_fact(statement)
 
 
-def test_extraction_drops_only_the_noise_fact():
-    noisy = source(NOISE[0])
+@pytest.mark.parametrize("statement, legacy_accepts", [(NOISE[0], False), ("settings.toml", True)])
+def test_extraction_drops_only_the_noise_fact(statement, legacy_accepts):
+    noisy = source(statement)
     useful = source(USEFUL[0], ident="s2")
 
     def candidate(record, category, key):
@@ -79,6 +105,8 @@ def test_extraction_drops_only_the_noise_fact():
         "decision",
         "preference",
     ]
+    legacy = validate_extraction(response(candidates), [noisy, useful], extended_fact_gate=False)
+    assert any(item["logical_key"] == "noisy-fact" for item in legacy["accepted"]) is legacy_accepts
 
 
 def test_ledger_rejects_a_noise_fact_from_saved_work(tmp_path):
@@ -91,6 +119,23 @@ def test_ledger_rejects_a_noise_fact_from_saved_work(tmp_path):
         result = ledger.finish(job["id"], job["lease_token"], [saved])
         assert result[0]["action"] == "reject"
         assert ledger.current_notes("test", "sample-project") == []
+
+
+@pytest.mark.parametrize("contract, action", [(4, "add"), (FACT_GATE_CONTRACT, "reject")])
+def test_ledger_uses_frozen_fact_gate_for_saved_work(tmp_path, contract, action):
+    with closing(db.open_db(tmp_path / "test.db", create=True)) as conn:
+        ledger = LearningLedger(conn)
+        payload = batch(text="`settings.toml`")
+        ledger.capture_batch(payload)
+        job = ledger.claim("worker")
+        ledger.checkpoint(
+            job["id"],
+            job["lease_token"],
+            {"execution_fingerprint": "f" * 64, "execution_configuration": {"contract": contract}},
+        )
+        saved = decision(payload) | {"category": "fact", "scope": "project"}
+        result = ledger.finish(job["id"], job["lease_token"], [saved])
+        assert result[0]["action"] == action
 
 
 @pytest.mark.parametrize("secret", ["password: fake-example-secret", "0123456789abcdef" * 4])
