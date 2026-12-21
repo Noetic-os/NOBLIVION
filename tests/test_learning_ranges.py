@@ -405,7 +405,8 @@ def test_prompt_hook_skips_its_store_call_when_the_session_started_with_no_items
     context = load("hooks/learning_context.py", "_ranges_context")
     calls = []
 
-    def get(build, env, timeout):
+    def get(build, env, timeout, *, heavy=False):
+        assert heavy
         url = build("http://127.0.0.1:1")
         calls.append(url)
         if "/learning/summary" in url:
@@ -444,7 +445,8 @@ def test_prompt_hook_asks_the_store_when_the_session_started_with_items(tmp_path
     context = load("hooks/learning_context.py", "_ranges_context2")
     calls = []
 
-    def get(build, env, timeout):
+    def get(build, env, timeout, *, heavy=False):
+        assert heavy
         url = build("http://127.0.0.1:1")
         calls.append(url)
         if "/learning/summary" in url:

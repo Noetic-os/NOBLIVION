@@ -41,7 +41,7 @@ def test_drop_shown_keeps_a_continuation_line_with_its_row():
 
 def run_prompt(monkeypatch, tmp_path, session, context):
     recall = SimpleNamespace(
-        store_get=lambda *args: {"context": context, "reason": None},
+        store_get=lambda *args, **kwargs: {"context": context, "reason": None},
         session_env=lambda env, event: env,
     )
     monkeypatch.setattr(hook, "load", lambda *args: recall)

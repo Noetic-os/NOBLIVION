@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- Learning context matches prompt words before loading and checking evidence. A context or summary request timeout no longer pauses recall in other sessions. The store logs the method and path of a disconnected request without its query text (NOBLIVION-291).
+
 ## 0.1.52 - 2026-12-14
 
 - `noblivion learning exclude-noise-facts` shows other active notes that share sources with matching facts. Apply keeps those notes active and reports active note counts before and after cleanup (NOBLIVION-289).

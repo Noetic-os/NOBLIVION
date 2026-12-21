@@ -506,6 +506,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         log.debug("http: %s", "message suppressed")
 
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except ConnectionError as exc:
+            # A client may have closed its socket while the store built the answer.
+            self.close_connection = True
+            try:
+                path = urlsplit(getattr(self, "path", "") or "").path
+            except ValueError:
+                path = "-"
+            log.warning(
+                "request error: %s %s %s",
+                type(exc).__name__,
+                getattr(self, "command", "-"),
+                path[:120],
+            )
+
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         self._send(code, {"detail": "bad request" if code < 500 else "not implemented"})
 

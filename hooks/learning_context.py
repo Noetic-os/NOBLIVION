@@ -119,7 +119,9 @@ def run(event: dict, environ: dict, *, codex: bool = False) -> dict:
             "limit_chars": 6000,
         }
     )
-    response = recall.store_get(lambda base: base + "/learning/context?" + params, env, 2.0)
+    response = recall.store_get(
+        lambda base: base + "/learning/context?" + params, env, 2.0, heavy=True
+    )
     context = response.get("context") if isinstance(response, dict) else None
     if (
         not isinstance(context, str)

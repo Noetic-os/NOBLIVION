@@ -22,6 +22,7 @@ import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1648,3 +1649,23 @@ def test_store_settings_from_env_file_and_defaults(tmp_path):
     home = config.home_root(bad)
     assert home
     assert config.load_store_settings(bad) == config.StoreSettings(shared_roots=(home,))
+
+
+def test_disconnected_request_log_names_route_without_query(monkeypatch, caplog):
+    handler = rest.Handler.__new__(rest.Handler)
+    handler.rfile = io.BytesIO(
+        b"GET /learning/context?query=private-fixture-prompt HTTP/1.0\r\n\r\n"
+    )
+    handler.wfile = io.BytesIO()
+    monkeypatch.setattr(handler, "_route", lambda method: (200, {}))
+    handler.server = SimpleNamespace(
+        store=SimpleNamespace(request_started=lambda: None, request_finished=lambda: None)
+    )
+
+    def disconnected(*args):
+        raise BrokenPipeError("private-fixture-prompt")
+
+    monkeypatch.setattr(handler, "_send", disconnected)
+    handler.handle_one_request()
+    assert "request error: BrokenPipeError GET /learning/context" in caplog.text
+    assert "private-fixture-prompt" not in caplog.text

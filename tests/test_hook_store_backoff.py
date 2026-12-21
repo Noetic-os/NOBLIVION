@@ -260,3 +260,46 @@ def test_the_stamp_never_makes_the_data_dir(sc, tmp_path):
     sc.mark_hung(env)
     assert not Path(env["NOBLIVION_DATA_DIR"]).exists()
     assert not sc.hung(env)
+
+
+@pytest.mark.parametrize(
+    "hook_name,route,event",
+    [
+        (
+            "learning_context",
+            "/learning/context",
+            {"hook_event_name": "UserPromptSubmit", "prompt": "cobalt"},
+        ),
+        ("learning_summary", "/learning/summary", {"hook_event_name": "SessionStart"}),
+    ],
+)
+def test_learning_route_timeout_leaves_no_stamp(
+    rh, sc, tmp_path, monkeypatch, hook_name, route, event
+):
+    from urllib.parse import parse_qs, urlsplit
+
+    from recall_helpers import health_reply
+
+    env = hook_env(tmp_path, NOBLIVION_RECALL_ROOT="demo")
+    token = write_store_files(tmp_path / "data", 40123)
+    paths = []
+
+    def get(url, given_token, budget):
+        request = urlsplit(url)
+        paths.append(request.path)
+        if request.path == "/health":
+            return health_reply(token, parse_qs(request.query)["nonce"][0])
+        assert request.path == route
+        raise rh.RecallError("timeout")
+
+    hook = load_hook(hook_name, "hooktest_learning_timeout")
+    load = hook.load
+    monkeypatch.setattr(
+        hook, "load", lambda path, name: rh if path.name == "recall_hook.py" else load(path, name)
+    )
+    monkeypatch.setattr(rh, "http_get_json", get)
+    assert (
+        _reason(lambda: hook.run({**event, "session_id": "caller"}, env, codex=True)) == "timeout"
+    )
+    assert paths == ["/health", route]
+    assert not (tmp_path / "data" / sc.HUNG_STAMP_FILE).exists()

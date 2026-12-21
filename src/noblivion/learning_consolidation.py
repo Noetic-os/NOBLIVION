@@ -15,6 +15,7 @@ import shlex
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from functools import partial
 
 from . import db
 from .learning_extract import (
@@ -710,8 +711,15 @@ class ConsolidationLedger:
         empty = {"context": "", "claims": [], "conflicts": [], "deferred": [], "reason": None}
         if not self.ledger.read_allowed(project, root, session_id):
             return {**empty, "reason": "memory use disabled"}
+        terms = _terms(query)
+        statement_filter = None
+        if query.strip():
+            # Match before reading evidence or validating supports (NOBLIVION-291).
+            statement_filter = partial(_shares_terms, terms)
         items = []
-        for note in self.ledger.semantic_notes(project, root, session_id=session_id):
+        for note in self.ledger.semantic_notes(
+            project, root, session_id=session_id, statement_filter=statement_filter
+        ):
             if not self.ledger.read_allowed(project, note["root"], session_id):
                 continue
             if is_noise_note(note):  # NOBLIVION-272: status or raw output is not a claim
@@ -738,10 +746,12 @@ class ConsolidationLedger:
                 }
             )
         for row in self.conn.execute(
-            "SELECT claim_id FROM learning_claims WHERE project=? AND "
+            "SELECT claim_id,statement FROM learning_claims WHERE project=? AND "
             "status='active' AND (root=? OR scope='general') ORDER BY claim_id",
             (project, root),
         ):
+            if statement_filter is not None and not statement_filter(row["statement"]):
+                continue
             claim = self.inspect(row["claim_id"])
             if self._current(claim, session_id):
                 claim["support_dates"] = sorted(
@@ -775,9 +785,6 @@ class ConsolidationLedger:
                         )
                     }
                 )
-        terms = _terms(query)
-        if query.strip():
-            items = [item for item in items if _shares_terms(terms, item["statement"])]
         items.sort(
             key=lambda c: (
                 -len(terms & set(re.findall(r"[\w.-]+", c["statement"].casefold()))),

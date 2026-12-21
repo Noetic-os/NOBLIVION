@@ -21,7 +21,8 @@ def test_query_context_passes_exact_scope_query_and_session(monkeypatch):
     envs = []
     context = "- Set fixture_39 to 739. [claim:c1 revision:2 support:e1 source:s1 span:0:26]"
 
-    def get(build, env, timeout):
+    def get(build, env, timeout, *, heavy=False):
+        assert heavy
         urls.append(build("http://127.0.0.1:1"))
         envs.append(env)
         return {"context": context, "reason": None}
@@ -54,7 +55,9 @@ def test_query_context_passes_exact_scope_query_and_session(monkeypatch):
     [{"context": "forbidden", "reason": "memory use disabled"}, {"context": "x" * 6001}, {}, None],
 )
 def test_invalid_or_disabled_context_is_not_delivered(monkeypatch, response):
-    recall = SimpleNamespace(store_get=lambda *args: response, session_env=lambda env, event: env)
+    recall = SimpleNamespace(
+        store_get=lambda *args, **kwargs: response, session_env=lambda env, event: env
+    )
     monkeypatch.setattr(hook, "load", lambda *args: recall)
     assert (
         hook.run(
@@ -82,7 +85,7 @@ def test_only_bounded_prompt_events_request_context(monkeypatch, event):
 def test_exact_8000_character_query_is_delivered_without_truncation(monkeypatch):
     requested = []
 
-    def get(build, *args):
+    def get(build, *args, **kwargs):
         requested.append(parse_qs(urlsplit(build("http://127.0.0.1:1")).query)["query"][0])
         return {"context": "- eligible fact", "reason": None}
 

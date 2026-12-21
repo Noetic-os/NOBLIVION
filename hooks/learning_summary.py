@@ -82,7 +82,9 @@ def run(event: dict, environ: dict, *, codex: bool = False) -> dict:
             "root": env["NOBLIVION_RECALL_ROOT"],
         }
     )
-    response = recall.store_get(lambda base: base + "/learning/summary?" + params, env, 2.0)
+    response = recall.store_get(
+        lambda base: base + "/learning/summary?" + params, env, 2.0, heavy=True
+    )
     summary = response.get("summary") if isinstance(response, dict) else None
     if isinstance(response, dict) and not response.get("reason"):
         try:

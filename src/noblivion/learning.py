@@ -16,7 +16,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1164,13 +1164,20 @@ class LearningLedger:
             self.retry(job_id, omit_withheld=omit_withheld)
         return ids
 
-    def current_notes(self, project: str, root: str) -> list[dict[str, Any]]:
+    def current_notes(
+        self, project: str, root: str, *, statement_filter: Callable[[str], bool] | None = None
+    ) -> list[dict[str, Any]]:
+        """Active owned notes, with an optional statement filter before evidence loads."""
         rows = self.conn.execute(
             "SELECT * FROM learning_notes WHERE project=? AND root=? AND status='active' "
             "ORDER BY logical_key,note_id",
             (project, root),
         ).fetchall()
-        return [self._note(row) for row in rows]
+        return [
+            self._note(row)
+            for row in rows
+            if statement_filter is None or statement_filter(row["statement"])
+        ]
 
     def note_vectors(self, project: str, note_ids: list[str], model: str) -> dict[str, list[float]]:
         """Stored vectors of ``model`` for these semantic targets (NOBLIVION-243).
@@ -1203,15 +1210,25 @@ class LearningLedger:
         return found
 
     def semantic_notes(
-        self, project: str, root: str, *, session_id: str = ""
+        self,
+        project: str,
+        root: str,
+        *,
+        session_id: str = "",
+        statement_filter: Callable[[str], bool] | None = None,
     ) -> list[dict[str, Any]]:
-        """Owned notes plus read-only general preferences from enabled source roots."""
-        notes = self.current_notes(project, root)
+        """Owned notes plus read-only general preferences from enabled source roots.
+
+        The optional statement filter runs before evidence loads for both kinds.
+        """
+        notes = self.current_notes(project, root, statement_filter=statement_filter)
         for row in self.conn.execute(
             "SELECT * FROM learning_notes WHERE project=? AND root<>? AND status='active' "
             "AND scope='general' AND category IN ('preference','workflow') ORDER BY note_id",
             (project, root),
         ):
+            if statement_filter is not None and not statement_filter(row["statement"]):
+                continue
             if not self.effective_controls(project, row["root"], session_id)["use"]:
                 continue
             note = self._note(row)
