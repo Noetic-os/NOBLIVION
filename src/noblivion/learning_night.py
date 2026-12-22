@@ -50,6 +50,7 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
         counts["seconds"] = round(counts["seconds"], 3)
     finished, failed, waiting, had_work = Counter(), Counter(), Counter(), 0
     merges, waiting_reasons = {}, Counter()
+    reading_work = merge_work = merge_failed = False
     for row in conn.execute(
         "SELECT id,project,root,session_id,kind,status,last_error,updated_at,"
         "json_extract(progress,'$.slices_done') slices_done FROM learning_jobs "
@@ -62,6 +63,11 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
         enabled = in_scope and controls["contribute"] and not controls["paused"]
         if enabled:
             had_work += 1
+            if kind == "consolidate":
+                merge_work |= status != "cancelled"
+                merge_failed |= status == "exhausted"
+            else:
+                reading_work |= status != "cancelled"
             if status in {"pending", "leased"}:
                 waiting[kind] += 1
         if start <= row["updated_at"] < end:
@@ -83,7 +89,12 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
 
     saved = decisions.get("add", 0)
     updated = decisions.get("update", 0) + decisions.get("supersede", 0)
-    alert = bool(had_work and not (saved or updated))
+    # A merge saves no lesson. A night with only merges fails when a merge
+    # failed or when no merge ran.
+    merge_ran = bool(model["merging"]["calls"] or finished["consolidate"])
+    alert = not (saved or updated) and (
+        reading_work or (merge_work and (merge_failed or not merge_ran))
+    )
     reason = ""
     if alert:
         if failed and not finished:

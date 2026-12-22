@@ -139,6 +139,34 @@ def test_report_counts_and_alert(tmp_path):
         assert not night_report(conn, start, end, scopes)["alert"]
 
 
+@pytest.mark.parametrize(
+    "jobs,calls,alert",
+    [
+        ([("consolidate", "done")], 1, False),
+        ([("consolidate", "pending")], 1, False),
+        ([("consolidate", "pending")], 0, True),
+        ([("consolidate", "exhausted")], 1, True),
+        ([("extract", "cancelled")], 0, False),
+        ([("extract", "pending"), ("consolidate", "done")], 1, True),
+        ([("extract", "done")], 0, True),
+    ],
+)
+def test_merge_only_night_alerts_only_when_merging_failed(tmp_path, jobs, calls, alert):
+    """NOBLIVION-294: a merge saves no lesson, so a night of merges is not a failed night."""
+    from noblivion.learning_night import night_report
+
+    start, end = time.time() - 100, time.time() - 10
+    with FakeStore(tmp_path).connection() as conn:
+        for kind, status in jobs:
+            job(conn, kind, kind, created=start - 1, updated=start + 2, status=status)
+        if calls:
+            conn.execute(
+                "INSERT INTO learning_budget VALUES ('m','consolidate','l',1,180,0,'settled',?,?)",
+                (start + 3, start + 8),
+            )
+        assert night_report(conn, start, end, {("demo", "example")})["alert"] is alert
+
+
 def test_report_written_once_after_downtime_and_alert_delivered(
     tmp_path, monkeypatch, caplog, capsys
 ):

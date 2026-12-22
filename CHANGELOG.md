@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- The learning night alert no longer appears after a night with only successful merges or only cancelled jobs (NOBLIVION-294).
+
 - Extract jobs in large folders store a digest of every managed note revision and keep only the selected nearest notes in comparison progress. Refreshes reuse valid comparisons and select from the full current note set. Jobs with a saved list snapshot can resume (NOBLIVION-293).
 
 - Reserve 15% of each configured learning window for consolidation by default, rotate folders, and return a merge lease at a call boundary when its share is used and other work is due. Write private morning reports with queue, lesson, call and merge counts. Show a recent alert in the store log, learning status and SessionStart when work waited without a saved or updated lesson. Add `noblivion learning night-report` (NOBLIVION-294).

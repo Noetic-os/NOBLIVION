@@ -286,7 +286,9 @@ the window's start and end. A late report uses the current job progress and
 scope controls, because the ledger does not keep a history of each job state.
 
 An alert appears when work was waiting in an enabled, unpaused scope and
-no lesson was saved or updated. The report gives the likely reason. The alert
+no lesson was saved or updated. A night with only merges is different, because a
+merge saves no lesson: it gives an alert only when a merge failed or no merge
+ran. Cancelled jobs do not count. The report gives the likely reason. The alert
 also appears in the store log and in `noblivion learning status`. SessionStart
 shows one short line while the report is less than 24 hours old. A night
 without an alert adds no line.
