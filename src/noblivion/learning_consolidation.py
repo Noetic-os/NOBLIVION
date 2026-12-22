@@ -27,6 +27,7 @@ from .learning_extract import (
     source_date,
 )
 from .learning_values import (
+    AnswerRefused,
     LearningError,
     ProposalRejected,
     SemanticSnapshotChanged,
@@ -503,11 +504,14 @@ class ConsolidationLedger:
                 raise LearningError("invalid semantic support relation")
             conflicts = verdict["conflicts"]
             if len(conflicts) > 32 or len(set(conflicts)) != len(conflicts):
-                raise LearningError("invalid semantic conflict count")
+                raise AnswerRefused("invalid semantic conflict count")
             for conflict_id in conflicts:
-                other = self.inspect(conflict_id)
+                try:
+                    other = self.inspect(conflict_id)
+                except LearningError as exc:
+                    raise AnswerRefused("semantic conflict is not a known claim") from exc
                 if other["project"] != claim["project"] or other["root"] != claim["root"]:
-                    raise LearningError("semantic conflict is outside claim scope")
+                    raise AnswerRefused("semantic conflict is outside claim scope")
                 self.conn.execute(
                     "INSERT OR IGNORE INTO learning_claim_edges VALUES (?,?,?,'conflict')",
                     (other["claim_id"], other["revision"], claim_id),
@@ -598,7 +602,7 @@ class ConsolidationLedger:
                         candidate[k] != target[k]
                         for k in ("kind", "category", "scope", "root", "effective_at")
                     ):
-                        raise LearningError("equivalent claims have different applicability")
+                        raise AnswerRefused("equivalent claims have different applicability")
                     equivalents.append(target)
                 elif relation["relation"] == "contradictory":
                     contradictions.append(target)
@@ -630,11 +634,11 @@ class ConsolidationLedger:
                 for ref in self.validate_supports(member["supports"], project, root):
                     support_map[ref["support_id"]] = ref
             if len(support_map) > self.settings.max_supports:
-                raise LearningError("equivalent support union exceeds hard limit")
+                raise AnswerRefused("equivalent support union exceeds hard limit")
             supports = list(support_map.values())
             effective = {s["effective_at"] for s in supports}
             if len(effective) != 1 or next(iter(effective)) != canonical["effective_at"]:
-                raise LearningError("equivalent support dates differ")
+                raise AnswerRefused("equivalent support dates differ")
             self._guards(canonical, supports)
             # Withdraw descendants of every changed revision before restoring
             # the canonical row. Their old parent revisions cannot remain live.

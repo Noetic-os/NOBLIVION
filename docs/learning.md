@@ -428,7 +428,7 @@ Extraction contract version 2 keeps the same three levels. So its smallest piece
 is twice as large: about 3,000 characters of a 24,000-character window. Version
 1 windows of 12,000 characters had no `length` result in 32 measured calls.
 
-For a semantic or derivation call, a `Provider:length` result holds the exact
+For a semantic call, a `Provider:length` result holds the exact
 request. Automatic attempts with the same request remain deferred and make no
 model call. A deferral of this kind, and a `ContextDependencyDeferred`
 deferral, gives the attempt back at most 24 times per job (about one day at one
@@ -874,8 +874,8 @@ changes or is superseded, the job refreshes only the units that contain that
 note. When a source is excluded or forgotten, the jobs that read it are
 cancelled and their progress is erased. The job keeps finished work from other
 units and reuses a saved support or equivalence answer when its complete
-request still matches. If the store refuses an answer, the job drops it and the
-next attempt asks again. The commit
+request still matches. If the store refuses the content of an answer, the job
+drops it and asks once more. The commit
 transaction checks the revisions of all notes in the frozen slice and the
 applicable claim revisions. The job loads note text from the current revisions
 and keeps only note IDs and revisions in the unit list. Jobs from 0.1.54 can
@@ -888,17 +888,34 @@ occur in one pass through a slice of n notes. Each unit can produce up to
 12 claims. Each claim can require one support call and one equivalence call.
 With 512 notes, the bound is 25,575 calls for one slice pass, or 51,150 including
 one format retry per call. Note revision changes can require additional calls.
-A proposal reply with twelve claims splits
+A proposal reply with twelve claims or a `Provider:length` result splits
 its unit into two halves, and each half is asked again. A half that also fills a
 reply splits again, so a unit of n notes gives at most 2n-1 units. A single note
-that still fills a reply is recorded as saturated and does not fail the job. A
+that still fills a reply or reaches the output limit is recorded as saturated
+and does not fail the job. A
 note with more than 32 supports, or one whose item is over the input limit, is
 recorded as omitted and does not fail the job. The job result counts the
 slices, the claims of every slice, and the saturated, overflow and omitted
 records. The support
 check and the equivalence check see only the unit the claim came from: the notes
 of that unit, and the active claims that cite one of them. A check that still
-does not fit the input limit is recorded as overflow and does not fail the job.
+does not fit the input limit or reaches the output limit is recorded as overflow
+and does not fail the job. A support overflow leaves the claim staged. An
+equivalence overflow leaves the supported claim active without merging it.
+This also applies when the format retry reaches the output limit. The job
+clears the request hold and format retry in the checkpoint that records the
+skip or split. Pending consolidate jobs from 0.1.54 and 0.1.55 can resume
+without sending the held request again. A refresh keeps limit records from
+unchanged units and checks affected claims again (NOBLIVION-294).
+One bad answer does not end a consolidate job (NOBLIVION-280). An invalid reply,
+a second reply with invalid JSON, or a failed format retry splits the
+proposal unit, or records a single note as saturated. For a support or
+equivalence check, the job records the claim as overflow with the reason. It
+does the same when the store refuses the content of the second answer, for
+example a conflict that is not a claim ID. A finished proposal unit or check
+renews the attempts of the job, so only `max_attempts` failures at the same
+step end it. An unsafe request, changed derivation settings and all other
+store refusals still fail the job.
 So a claim that contradicts a note outside its unit can pass (NOBLIVION-284).
 Correction, supersession, exclusion, forgetting and root use-off synchronously
 withdraw transitive descendants before returning. Reads independently validate
