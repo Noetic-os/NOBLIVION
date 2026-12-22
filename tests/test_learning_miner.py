@@ -69,7 +69,7 @@ class Fake:
 
     def complete(self, messages, *, max_tokens, timeout, response_schema):
         assert max_tokens == 8192
-        assert timeout == 180
+        assert timeout == 300
         assert response_schema["additionalProperties"] is False
         self.requests.append((json.loads(messages[1]["content"]), response_schema))
         answer = next(self.answers)

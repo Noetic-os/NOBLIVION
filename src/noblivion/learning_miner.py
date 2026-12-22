@@ -592,7 +592,7 @@ class Miner:
             start = time.monotonic()
             try:
                 reply = self.provider.complete(
-                    messages, max_tokens=8192, timeout=180, response_schema=schema
+                    messages, max_tokens=8192, timeout=300, response_schema=schema
                 )
             except ProviderError as error:
                 metric.update(outcome=error.reason, tokens=error.tokens)
