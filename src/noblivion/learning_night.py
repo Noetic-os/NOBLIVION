@@ -33,7 +33,7 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
         )
     )
     model = {kind: {"calls": 0, "seconds": 0.0} for kind in ("reading", "merging")}
-    sessions = set()
+    sessions, merge_ran = set(), False
     for row in conn.execute(
         "SELECT j.kind,j.project,j.root,j.session_id,b.seconds,b.status,b.created_at,"
         "b.updated_at FROM learning_budget b JOIN learning_jobs j ON j.id=b.job_id "
@@ -43,6 +43,8 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
         kind = "merging" if row["kind"] == "consolidate" else "reading"
         stopped = end if row["status"] == "reserved" else min(end, row["updated_at"])
         model[kind]["calls"] += 1
+        # Only a settled call has an answer; an outage leaves uncertain calls.
+        merge_ran |= kind == "merging" and row["status"] == "settled"
         model[kind]["seconds"] += max(0, min(row["seconds"], stopped - row["created_at"]))
         if row["kind"] == "extract":
             sessions.add((row["project"], row["root"], row["session_id"]))
@@ -65,7 +67,7 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
             had_work += 1
             if kind == "consolidate":
                 merge_work |= status != "cancelled"
-                merge_failed |= status == "exhausted"
+                merge_failed |= status == "exhausted" and row["updated_at"] < end
             else:
                 reading_work |= status != "cancelled"
             if status in {"pending", "leased"}:
@@ -90,14 +92,14 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
     saved = decisions.get("add", 0)
     updated = decisions.get("update", 0) + decisions.get("supersede", 0)
     # A merge saves no lesson. A night with only merges fails when a merge
-    # failed or when no merge ran.
-    merge_ran = bool(model["merging"]["calls"] or finished["consolidate"])
+    # failed or when no merge got an answer.
+    merge_ran = merge_ran or bool(finished["consolidate"])
     alert = not (saved or updated) and (
         reading_work or (merge_work and (merge_failed or not merge_ran))
     )
     reason = ""
     if alert:
-        if failed and not finished:
+        if failed and not (finished and reading_work):
             reason = "Jobs failed. Top reasons: " + ", ".join(
                 f"{error} ({count})" for error, count in failed.most_common(3)
             )

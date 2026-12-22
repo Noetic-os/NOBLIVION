@@ -167,6 +167,37 @@ def test_merge_only_night_alerts_only_when_merging_failed(tmp_path, jobs, calls,
         assert night_report(conn, start, end, {("demo", "example")})["alert"] is alert
 
 
+def test_merge_only_night_alerts_when_no_call_was_answered(tmp_path):
+    from noblivion.learning_night import night_report
+
+    start, end = time.time() - 100, time.time() - 10
+    with FakeStore(tmp_path).connection() as conn:
+        job(conn, "m", "consolidate", created=start - 1, updated=start + 9)
+        conn.execute("UPDATE learning_jobs SET last_error='Provider:unavailable'")
+        conn.execute(
+            "INSERT INTO learning_budget VALUES ('b','m','l',1,180,0,'uncertain',?,?)",
+            (start + 3, start + 8),
+        )
+        report = night_report(conn, start, end, {("demo", "example")})
+        assert report["alert"] and "Provider:unavailable" in report["reason"]
+
+
+def test_merge_only_night_names_a_failed_merge(tmp_path):
+    from noblivion.learning_night import night_report
+
+    start, end = time.time() - 100, time.time() - 10
+    scopes = {("demo", "example")}
+    with FakeStore(tmp_path).connection() as conn:
+        job(conn, "ok", "consolidate", created=start - 1, updated=start + 2, status="done")
+        job(conn, "bad", "consolidate", created=start - 1, updated=end + 5, status="exhausted")
+        conn.execute("UPDATE learning_jobs SET last_error='Merge:broken' WHERE id='bad'")
+        # The merge failed after the window, so the night itself was good.
+        assert not night_report(conn, start, end, scopes)["alert"]
+        conn.execute("UPDATE learning_jobs SET updated_at=? WHERE id='bad'", (start + 5,))
+        report = night_report(conn, start, end, scopes)
+        assert report["alert"] and "Merge:broken" in report["reason"]
+
+
 def test_report_written_once_after_downtime_and_alert_delivered(
     tmp_path, monkeypatch, caplog, capsys
 ):
