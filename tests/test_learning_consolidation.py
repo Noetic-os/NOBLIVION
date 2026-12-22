@@ -2193,3 +2193,217 @@ def test_refresh_remaps_unchanged_saturation_and_drops_changed_saturation(ledger
     _refresh_stage(store, stage, snapshot, items)
     assert stage["units"][0] == [1] and stage["next_unit"] == 1
     assert stage["saturated"] == [{"unit": 0, "reason": "synthesis proposal output limit"}]
+
+
+# --- NOBLIVION-280: one refused answer or transient error never ends a merge --
+
+
+def job_row(ledger, ident):
+    row = ledger.conn.execute(
+        "SELECT status,attempts,last_error FROM learning_jobs WHERE id=?", (ident,)
+    ).fetchone()
+    return tuple(row)
+
+
+class TransientProvider(SliceProvider):
+    """Fails each distinct request a number of times before it answers."""
+
+    def __init__(self, times, *, key=None):
+        super().__init__(first_claims=12)
+        self.times = times
+        self.key = key
+        self.failures = {}
+
+    def complete(self, messages, **kwargs):
+        request = messages[-1]["content"]
+        failed = self.failures.get(request, 0)
+        if failed < self.times and (self.key is None or self.key in json.loads(request)):
+            self.failures[request] = failed + 1
+            raise ProviderError("transport")
+        return super().complete(messages, **kwargs)
+
+
+def test_transient_errors_between_finished_steps_do_not_exhaust_a_merge(ledgers):
+    ledger, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = TransientProvider(1)
+    worker = slice_worker(ledger, provider)
+    for _ in range(10):
+        run_to_end(ledger, worker, ident)
+    assert job_row(ledger, ident)[0] == "done"
+    assert len(provider.failures) > 4
+
+
+@pytest.mark.parametrize("key", ["notes", "claim"])
+def test_the_same_request_failing_four_times_still_exhausts_a_merge(ledgers, key):
+    ledger, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = TransientProvider(100, key=key)
+    assert run_to_end(ledger, slice_worker(ledger, provider), ident) == "exhausted"
+    assert job_row(ledger, ident)[1:] == (4, "Provider:transport")
+    assert list(provider.failures.values()) == [4]
+
+
+class MalformedProvider(SliceProvider):
+    """Changes the first reply to a request that holds the key."""
+
+    def __init__(self, key, change):
+        super().__init__(first_claims=2)
+        self.key = key
+        self.change = change
+        self.bad = None
+
+    def complete(self, messages, **kwargs):
+        response = super().complete(messages, **kwargs)
+        task = json.loads(messages[-1]["content"])
+        if self.key not in task or self.bad:
+            return response
+        self.bad = task
+        answer = json.loads(response.content)
+        next(iter(answer.values()))[0].update(self.change)
+        return ProviderResponse(json.dumps(answer), 100)
+
+
+@pytest.mark.parametrize(
+    "key,change",
+    [
+        ("notes", {"support_ids": ["fabricated"]}),
+        ("claim", {"support_ids": []}),
+        ("claim", {"relation": []}),
+        ("candidate", {"target_id": "fabricated"}),
+        ("candidate", {"target_id": []}),
+        ("candidate", {"relation": []}),
+    ],
+)
+def test_one_malformed_reply_does_not_end_a_merge(ledgers, key, change):
+    ledger, store, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = MalformedProvider(key, change)
+    result = slice_worker(ledger, provider).run_once()
+    assert result["status"] == "done"
+    stage = job_progress(ledger, ident)[1]["derivation"]
+    if key == "notes":
+        first = provider.proposals()[0]
+        assert provider.proposals() == [first, [first[0]], [first[1]]]
+        assert "saturated" not in stage and "overflow" not in stage
+        return
+    claim_id = provider.bad[key]["claim_id"]
+    kind, status = {"claim": ("support", "staged"), "candidate": ("equivalence", "active")}[key]
+    assert stage["overflow"] == [{"claim_id": claim_id, "reason": f"invalid {kind} reply"}]
+    assert store.inspect(claim_id)["status"] == status
+
+
+def test_a_single_note_with_a_malformed_proposal_reply_is_recorded(ledgers):
+    ledger, _ = ledgers
+    learn(ledger, 1, "The cobalt otter service listens at 127.0.0.1:4317.")
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = MalformedProvider("notes", {"support_ids": ["fabricated"]})
+    result = slice_worker(ledger, provider).run_once()
+    assert result["status"] == "done" and result["saturated"] == 1
+    assert job_progress(ledger, ident)[1]["derivation"]["saturated"] == [
+        {"unit": 0, "reason": "invalid synthesis proposal reply"}
+    ]
+
+
+@pytest.mark.parametrize("key", ["notes", "claim"])
+@pytest.mark.parametrize("retry", ["transport", "timeout", "unavailable", "invalid JSON"])
+def test_a_failed_format_retry_does_not_end_a_merge(ledgers, key, retry):
+    class BadFormat(SliceProvider):
+        asked = 0
+
+        def complete(self, messages, **kwargs):
+            if key in json.loads(messages[-1]["content"]):
+                self.asked += 1
+                if self.asked == 2 and retry != "invalid JSON":
+                    raise ProviderError(retry)
+                if self.asked <= 2:
+                    return ProviderResponse("{", 10)
+            return super().complete(messages, **kwargs)
+
+    ledger, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = BadFormat()
+    assert run_to_end(ledger, slice_worker(ledger, provider), ident) == "done"
+    progress = job_progress(ledger, ident)[1]
+    assert "format_repair" not in progress
+    # The two halves of the unit are asked, or the one check is recorded.
+    assert provider.asked == (4 if key == "notes" else 2)
+    assert len(progress["overflow"]) == (key == "claim")
+
+
+def test_a_verdict_that_names_a_note_as_conflict_does_not_end_a_merge(ledgers):
+    class NoteConflict(SliceProvider):
+        def complete(self, messages, **kwargs):
+            response = super().complete(messages, **kwargs)
+            task = json.loads(messages[-1]["content"])
+            if "claim" not in task:
+                return response
+            conflicts = [task["other_current_notes"][0]["note_id"]]
+            bad = verdict(task["claim"], relation="contradictory", conflicts=conflicts)
+            return ProviderResponse(json.dumps({"verdicts": [bad]}), 100)
+
+    ledger, store, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = NoteConflict()
+    assert slice_worker(ledger, provider).run_once()["status"] == "done"
+    asked = [r["claim"]["claim_id"] for r in provider.requests if "claim" in r]
+    assert len(asked) == 2 and len(set(asked)) == 1
+    stage = job_progress(ledger, ident)[1]["derivation"]
+    assert stage["overflow"] == [
+        {"claim_id": asked[0], "reason": "semantic conflict is not a known claim"}
+    ]
+    assert stage["answers"] == {} and "refused" not in stage
+    assert store.inspect(asked[0])["status"] == "staged"
+
+
+def refused_equivalence(ledgers):
+    """A candidate that the provider calls equivalent to a claim of another kind."""
+    ledger, store = ledgers
+    text = "The cobalt otter service listens at 127.0.0.1:4317."
+    note = learn(ledger, 1, text)
+    claim = store.stage(
+        proposal(store, [note], statement=text, kind="explicit_statement"), "test", "demo"
+    )
+    store.admit(claim["claim_id"], verdict(claim))
+    return ledger, store, ledger.enqueue_derivation("test", "demo", "B")
+
+
+def test_an_equivalence_the_store_always_refuses_does_not_end_a_merge(ledgers):
+    ledger, store, ident = refused_equivalence(ledgers)
+    provider = EquivalenceProvider()
+    assert slice_worker(ledger, provider).run_once()["status"] == "done"
+    assert provider.calls == 4
+    stage = job_progress(ledger, ident)[1]["derivation"]
+    [record] = stage["overflow"]
+    assert record["reason"] == "equivalent claims have different applicability"
+    assert store.inspect(record["claim_id"])["status"] == "active"
+
+
+def test_a_refused_answer_is_asked_again_only_once_across_runs(ledgers):
+    class FailSecond(EquivalenceProvider):
+        asked = 0
+
+        def complete(self, messages, **kwargs):
+            if "candidate" in json.loads(messages[-1]["content"]):
+                self.asked += 1
+                if self.asked == 2:
+                    raise ProviderError("transport")
+            return super().complete(messages, **kwargs)
+
+    ledger, _, ident = refused_equivalence(ledgers)
+    provider = FailSecond()
+    assert run_to_end(ledger, slice_worker(ledger, provider), ident) == "done"
+    assert provider.asked == 3
+
+
+@pytest.mark.parametrize("method", ["admit", "reconcile_equivalence"])
+def test_a_store_refusal_outside_the_answer_still_fails_the_merge(ledgers, monkeypatch, method):
+    ledger, store, ident = refused_equivalence(ledgers)
+
+    def refuse(*args, **kwargs):
+        raise LearningError("claim support memory use disabled")
+
+    monkeypatch.setattr(type(store), method, refuse)
+    assert slice_worker(ledger, EquivalenceProvider()).run_once()["status"] == "failed"
+    assert job_row(ledger, ident)[2] == "LearningError: claim support memory use disabled"
+    assert "overflow" not in job_progress(ledger, ident)[1]["derivation"]

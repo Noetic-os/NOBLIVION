@@ -16,6 +16,10 @@ class ProposalRejected(LearningError):
     """A generated claim failed a content guard; drop that one proposal, not the job."""
 
 
+class AnswerRefused(LearningError):
+    """The store refused the content of a model answer; skip that check, not the job."""
+
+
 class SemanticSnapshotChanged(LearningError):
     """Managed memories changed after semantic comparison; retry the comparison."""
 
