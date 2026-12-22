@@ -236,11 +236,11 @@ def test_json_retry_and_failure():
         {"checks": []},
         ProviderError("timeout"),
         "not json",
-        {"checks": [{"id": "lesson-1", "supported": "yes", "clear": "yes", "lasting": "yes"}]},
+        {"checks": [{"id": "L1", "supported": "yes", "clear": "yes", "lasting": "yes"}]},
         {
             "checks": [
                 {
-                    "id": "lesson-1",
+                    "id": "L1",
                     "supported": "no",
                     "clear": "yes",
                     "lasting": "yes",
@@ -257,14 +257,58 @@ def test_check_fails_closed(answer):
     assert miner.rejected
 
 
+def refuse(payload, schema):
+    answer = yes(payload, schema)
+    answer["checks"][0].update(supported="no", reason="No quote shows the audit.")
+    return answer
+
+
+def rewrite(**extra):
+    fields = {"title": "Setup notebook", "when": "During setup", "lesson": RULE, "why": ""}
+    questions = ["Which notebook?", "What is the setup rule?"]
+    return {"lessons": [{"id": "L1", **fields, "questions": questions, **extra}]}
+
+
+def test_repair_removes_the_refused_claim():
+    claim = RULE + " An audit requires this."
+    fake = Fake(pick(), {"lessons": [proposal(lesson=claim)]}, refuse, rewrite(), yes, add)
+    output = Miner(fake).run([source(1, RULE)])
+    assert fake.requests[3][0][0]["refused_because"] == "No quote shows the audit."
+    assert [lesson["lesson"] for lesson in output["kept"]] == [RULE]
+    assert output["kept"][0]["quotes"][0]["quote"] == RULE
+    assert output["repaired"] == 1
+
+
+def test_repair_is_checked_again_and_only_once():
+    fake = Fake(pick(), {"lessons": [proposal()]}, refuse, rewrite(title="New"), refuse)
+    output = Miner(fake).run([source(1, RULE)])
+    assert output["kept"] == []
+    assert len(fake.requests) == 5
+
+
+@pytest.mark.parametrize("extra", [{"lesson": ""}, {"title": "x" * 121}, {"questions": []}])
+def test_repair_rejects_bad_text(extra):
+    fake = Fake(pick(), {"lessons": [proposal()]}, refuse, rewrite(**extra))
+    assert Miner(fake).run([source(1, RULE)])["kept"] == []
+
+
+def test_missing_check_is_asked_once_more():
+    assert len(Miner(Fake({"checks": []}, yes)).check([valid_lesson()])) == 1
+
+
+def test_unusable_compare_answer_is_asked_once_more():
+    result = Miner(Fake({"decisions": []}, add)).compare([valid_lesson()], [])
+    assert result == {"lesson-1": {"action": "add"}}
+
+
 def test_unknown_compare_target():
     answer = {
         "decisions": [{"id": "L1", "action": "update", "note": "unknown", "reason": "New state"}]
     }
-    assert Miner(Fake(answer)).compare([valid_lesson()], []) == {
+    assert Miner(Fake(answer, answer)).compare([valid_lesson()], []) == {
         "lesson-1": {"action": "undecided"}
     }
-    assert Miner(Fake({"decisions": []})).compare([valid_lesson()], []) == {
+    assert Miner(Fake({"decisions": []}, {"decisions": []})).compare([valid_lesson()], []) == {
         "lesson-1": {"action": "undecided"}
     }
 
@@ -380,7 +424,7 @@ def test_large_compare_pool_fails_closed():
     notes = [
         {"note_id": f"note-{i}", "scope": "project", "statement": RULE * 100} for i in range(16)
     ]
-    fake = Fake(add, {"decisions": []}, add)
+    fake = Fake(add, {"decisions": []}, add, {"decisions": []}, {"decisions": []})
     result = Miner(fake).compare([valid_lesson()], notes)
     assert len(fake.requests) >= 2
     assert all(

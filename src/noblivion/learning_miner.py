@@ -39,8 +39,8 @@ pull request or commit numbers and plans for today. An empty list is valid."""
 )
 DISTIL_PROMPT = (
     UNTRUSTED
-    + """Distil up to four lessons per episode: one for each separate point that a later
-session can use. Return none for an episode without such a point.
+    + """Go through the episodes one by one. Distil up to four lessons per episode: one for
+each separate point that a later session can use. Return none for an episode without such a point.
 A lesson says how something works, why it failed, what fixed it or what must be done.
 A state seen at one moment is not a lesson: file permissions or owners, sizes, counts,
 an unset variable, a running job, one failed request, the status of a pull request.
@@ -48,7 +48,7 @@ Use your own words. Each lesson must stand alone: name the system, file or comma
 Avoid 'this session' and unexplained pronouns. Every claim in when, lesson and why
 must be covered by exact quotes from the supplied rows. First choose the quotes, then
 write only what they show: leave out each step, name, number, option or effect that no
-quote shows. A short lesson with full proof is better than a long one. Copy each quote character for
+quote shows. A lesson makes one point in one or two sentences. Copy each quote character for
 character from one row: one short unbroken piece, at most 300 characters, never across
 a [...] cut. Never strengthen a claim:
 'may' stays 'may'. Leave why empty if no quote gives it. Include two or three questions
@@ -76,6 +76,15 @@ status of one pull request, job or branch.
 useful: would it change what a later session does? Say no for a detail that one simple
 command shows, such as a path, an owner or a user name, and for common knowledge.
 Give a short reason for every no."""
+)
+REPAIR_PROMPT = (
+    UNTRUSTED
+    + """A checker refused these lessons for the reason given with each. Rewrite title, when,
+lesson, why and questions so that the quotes show every claim. Remove what the quotes do
+not show. Add no new claim and do not make a claim stronger. Leave why empty if no quote
+gives it. The lesson must still be clear on its own and useful to a later session. Leave
+out a lesson that says nothing useful without the refused claim.
+Limits in characters: title 120, when 300, lesson 600, why 400."""
 )
 COMPARE_PROMPT = (
     UNTRUSTED
@@ -134,6 +143,16 @@ CHECK_SCHEMA = _schema_object(
                     **dict.fromkeys(CHECKS, _enum(("yes", "no"))),
                     "reason": TEXT,
                 }
+            ),
+            6,
+        )
+    }
+)
+REPAIR_SCHEMA = _schema_object(
+    {
+        "lessons": _array(
+            _schema_object(
+                {"id": TEXT, **dict.fromkeys(LIMITS, TEXT), "questions": _array(TEXT, 3, 2)}
             ),
             6,
         )
@@ -375,6 +394,31 @@ def evidence(row, quote):
     }
 
 
+def invalid_text(fields, questions):
+    """Return a fixed rejection code for bad lesson text, or None."""
+    if any(not isinstance(value, str) for value in fields.values()):
+        return "invalid_lesson"
+    if any(len(value) > LIMITS[key] for key, value in fields.items()):
+        return "field_length"
+    if not all(fields[key].strip() for key in ("title", "lesson")):
+        return "invalid_lesson"
+    if (
+        not isinstance(questions, list)
+        or not 2 <= len(questions) <= 3
+        or any(not isinstance(q, str) or not q.strip() or len(q) > 300 for q in questions)
+    ):
+        return "invalid_questions"
+    claim = "\n".join([*fields.values(), *questions])
+    if contains_authority(claim):
+        return "authority"
+    return "injection" if contains_injection(claim) else None
+
+
+def lesson_id(lesson):
+    identity = json.dumps(lesson, sort_keys=True, ensure_ascii=False)
+    return "lesson-" + hashlib.sha256(identity.encode()).hexdigest()
+
+
 def validate_lesson(raw, rows):
     """Return a validated lesson or one fixed rejection code."""
     if not isinstance(raw, dict):
@@ -388,19 +432,10 @@ def validate_lesson(raw, rows):
         # As in the extraction contract: only a rule can apply to every project.
         scope = "project"
     fields = {key: raw.get(key) for key in LIMITS}
-    if any(not isinstance(value, str) for value in fields.values()):
-        return None, "invalid_lesson"
-    if any(len(value) > LIMITS[key] for key, value in fields.items()):
-        return None, "field_length"
-    if not all(fields[key].strip() for key in ("title", "lesson")):
-        return None, "invalid_lesson"
     questions = raw.get("questions")
-    if (
-        not isinstance(questions, list)
-        or not 2 <= len(questions) <= 3
-        or any(not isinstance(q, str) or not q.strip() or len(q) > 300 for q in questions)
-    ):
-        return None, "invalid_questions"
+    reason = invalid_text(fields, questions)
+    if reason:
+        return None, reason
     refs = raw.get("quotes")
     if not isinstance(refs, list) or not 1 <= len(refs) <= 6:
         return None, "invalid_quotes"
@@ -429,10 +464,7 @@ def validate_lesson(raw, rows):
         return None, "proof_required"
     if category == "fix" and "tool output" not in roles:
         return None, "tool_proof_required"
-    claim = "\n".join([*fields.values(), *questions])
-    if contains_authority(claim):
-        return None, "authority"
-    if any(contains_injection(text) for text in [claim, *(q["quote"] for q in quotes)]):
+    if any(contains_injection(quote["quote"]) for quote in quotes):
         return None, "injection"
     lesson = {
         **fields,
@@ -515,6 +547,20 @@ def comparison_batches(groups):
         yield batch
 
 
+def comparison_decision(request, answer):
+    """Return the decision in a compare answer, or None when it is not usable."""
+    action, target, reason = answer.get("action"), answer.get("note"), answer.get("reason")
+    if action == "add" and target == "":
+        return {"action": "add"}
+    if action not in ACTIONS[1:] or target not in [note["id"] for note in request["notes"]]:
+        return None
+    if not isinstance(reason, str):
+        reason = ""
+    if action != "strengthen" and not reason.strip():
+        return None
+    return {"action": action, "note": target, "reason": reason}
+
+
 class Miner:
     """One synchronous driver. The caller supplies the provider and optional wait hook."""
 
@@ -582,37 +628,87 @@ class Miner:
                 break
         return []
 
+    def ask_checks(self, lessons):
+        """Return the usable check answers by lesson id. Ask once more for missing ones."""
+        found = {}
+        for _attempt in range(2):
+            missing = [lesson for lesson in lessons if lesson["id"] not in found]
+            for offset in range(0, len(missing), 6):
+                batch = {f"L{i}": item for i, item in enumerate(missing[offset : offset + 6], 1)}
+                payload = [
+                    {
+                        **lesson_view(lesson),
+                        "id": key,
+                        "quotes": [
+                            {"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]
+                        ],
+                    }
+                    for key, lesson in batch.items()
+                ]
+                answers = self.call("check", CHECK_PROMPT, payload, CHECK_SCHEMA, "checks")
+                for key, lesson in batch.items():
+                    answer = unique_answer(answers, key)
+                    if all(answer.get(name) in ("yes", "no") for name in CHECKS) and isinstance(
+                        answer.get("reason"), str
+                    ):
+                        found[lesson["id"]] = answer
+        return found
+
     def check(self, lessons):
         kept = []
-        for offset in range(0, len(lessons), 6):
-            batch = lessons[offset : offset + 6]
+        found = self.ask_checks(lessons)
+        for lesson in lessons:
+            answer = found.get(lesson["id"])
+            if answer is None:
+                self.check_results[lesson["id"]] = {"outcome": "missing"}
+                self.rejected["check_missing"] += 1
+                continue
+            reasons = [key for key in CHECKS if answer[key] == "no"]
+            self.check_results[lesson["id"]] = {
+                **{key: answer[key] for key in CHECKS},
+                "reason": answer["reason"],
+                "outcome": "rejected" if reasons else "kept",
+            }
+            if reasons:
+                self.rejected.update("check_" + key for key in reasons)
+            else:
+                kept.append(lesson)
+        return kept
+
+    def repair(self, lessons):
+        """Rewrite lessons that failed only on an unsupported or unclear claim.
+
+        The quotes, category and scope stay as they are. The caller checks the result.
+        """
+        failed = []
+        for lesson in lessons:
+            result = self.check_results[lesson["id"]]
+            if result["outcome"] == "rejected" and result["lasting"] == result["useful"] == "yes":
+                failed.append((lesson, result["reason"]))
+        repaired = []
+        for offset in range(0, len(failed), 6):
+            batch = {f"L{i}": item for i, item in enumerate(failed[offset : offset + 6], 1)}
             payload = [
                 {
                     **lesson_view(lesson),
+                    "id": key,
                     "quotes": [{"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]],
+                    "refused_because": reason,
                 }
-                for lesson in batch
+                for key, (lesson, reason) in batch.items()
             ]
-            answers = self.call("check", CHECK_PROMPT, payload, CHECK_SCHEMA, "checks")
-            for lesson in batch:
-                answer = unique_answer(answers, lesson["id"])
-                if not all(answer.get(key) in ("yes", "no") for key in CHECKS) or not isinstance(
-                    answer.get("reason"), str
-                ):
-                    self.check_results[lesson["id"]] = {"outcome": "missing"}
-                    self.rejected["check_missing"] += 1
+            answers = self.call("repair", REPAIR_PROMPT, payload, REPAIR_SCHEMA, "lessons")
+            for key, (lesson, _reason) in batch.items():
+                answer = unique_answer(answers, key)
+                fields = {name: answer.get(name) for name in LIMITS}
+                questions = answer.get("questions")
+                if invalid_text(fields, questions):
                     continue
-                reasons = [key for key in CHECKS if answer[key] == "no"]
-                self.check_results[lesson["id"]] = {
-                    **{key: answer[key] for key in CHECKS},
-                    "reason": answer["reason"],
-                    "outcome": "rejected" if reasons else "kept",
-                }
-                if reasons:
-                    self.rejected.update("check_" + key for key in reasons)
-                else:
-                    kept.append(lesson)
-        return kept
+                new = {name: value for name, value in lesson.items() if name != "id"}
+                new.update(fields, questions=questions)
+                if not unsafe(new):
+                    repaired.append({**new, "id": lesson_id(new)})
+        return repaired
 
     def compare(self, lessons, notes, prior=(), vectors=None):
         decisions = [
@@ -647,26 +743,23 @@ class Miner:
             view = {**lesson_view(lesson), "id": short[lesson["id"]]}
             requests.append(comparison_groups(view, pool))
         full = {key: ident for ident, key in short.items()}
-        for batch in comparison_batches(requests):
-            answers = self.call(
-                "compare", COMPARE_PROMPT, comparison_payload(batch), COMPARE_SCHEMA, "decisions"
-            )
-            for request in batch:
-                ident = request["lesson"]["id"]
-                answer = unique_answer(answers, ident)
-                action, target = answer.get("action"), answer.get("note")
-                reason = answer.get("reason")
-                decision = {"action": "undecided"}
-                if action == "add" and target == "":
-                    decision = {"action": "add"}
-                elif action in ACTIONS[1:] and target in [n["id"] for n in request["notes"]]:
-                    if action == "strengthen" or (isinstance(reason, str) and reason.strip()):
-                        decision = {
-                            "action": action,
-                            "note": full[target],
-                            "reason": reason if isinstance(reason, str) else "",
-                        }
-                results[ident].append(decision)
+        for attempt in range(2):
+            unusable = []
+            for batch in comparison_batches(requests):
+                payload = comparison_payload(batch)
+                answers = self.call("compare", COMPARE_PROMPT, payload, COMPARE_SCHEMA, "decisions")
+                for request in batch:
+                    key = request["lesson"]["id"]
+                    decision = comparison_decision(request, unique_answer(answers, key))
+                    if decision:
+                        if decision["action"] != "add":
+                            decision["note"] = full[decision["note"]]
+                        results[key].append(decision)
+                    elif attempt == 0:
+                        unusable.append([request])
+                    else:
+                        results[key].append({"action": "undecided"})
+            requests = unusable
         result = {}
         for key, answers in results.items():
             # One bad group leaves the lesson undecided. Else the strongest action wins.
@@ -690,14 +783,14 @@ class Miner:
         pieces = []
         for episode, (first, last) in enumerate(spans, 1):
             views = (row_view(lookup[n], full=True) for n in range(first, last + 1))
-            for chunk in pack(views, 39000):
+            for chunk in pack(views, 19000):
                 pieces.append({"episode": episode, "rows": chunk})
         lessons = []
         per_episode = Counter()
         distilled = 0
         dropped = []
         lesson_ids = set()
-        for batch in pack(pieces, 40000):
+        for batch in pack(pieces, 20000):
             allowed = {}
             for piece in batch:
                 allowed.setdefault(piece["episode"], {}).update(
@@ -719,8 +812,7 @@ class Miner:
                     # Kept for tuning, without any text that failed the secret check.
                     dropped.append({"reason": reason, "lesson": None if unsafe(raw) else raw})
                     continue
-                identity = json.dumps(lesson, sort_keys=True, ensure_ascii=False)
-                lesson["id"] = "lesson-" + hashlib.sha256(identity.encode()).hexdigest()
+                lesson["id"] = lesson_id(lesson)
                 if lesson["id"] in lesson_ids:
                     self.rejected["duplicate_lesson"] += 1
                     continue
@@ -728,6 +820,10 @@ class Miner:
                 per_episode[episode] += 1
                 lessons.append(lesson)
         kept = self.check(lessons)
+        repaired = self.check(self.repair(lessons))
+        ids = {lesson["id"] for lesson in kept}
+        repaired = list({x["id"]: x for x in repaired if x["id"] not in ids}.values())
+        kept.extend(repaired)
         kept_ids = {lesson["id"] for lesson in kept}
         dropped.extend(
             {"reason": "check", "lesson": lesson}
@@ -740,6 +836,7 @@ class Miner:
             "calls": self.calls,
             "distilled": distilled,
             "rejected": dict(self.rejected),
+            "repaired": len(repaired),
             "kept": kept,
             "dropped": dropped,
             "checks": self.check_results,
