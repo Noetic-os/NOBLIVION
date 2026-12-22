@@ -186,7 +186,14 @@ _TAGS += [
     "system-notification",
     "local-command-caveat",
     "local-command-stdout",
+    "recommended_plugins",
+    "hook_prompt",
+    "skill-format",
+    "side-sessions-event",
 ]
+# The host stores skill and command texts, summaries of older sessions and pastes as
+# user rows, cut into parts without a mark. They are long; what a person types is short.
+HUMAN_LIMIT = 2000
 _TAG = re.compile(
     r"<(?P<close>/)?(?P<tag>(?:" + "|".join(map(re.escape, _TAGS)) + r")[\w-]*)(?:\s[^>]*|)>", re.I
 )
@@ -194,6 +201,9 @@ _NOTICE = re.compile(
     r"(?im)\[SYSTEM NOTIFICATION - NOT USER INPUT\]|^\s*(?:"
     r"(?:\w+\s+)?hook (?:output|feedback|success|error|additional context)\s*:|"
     r"(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop|SessionEnd) hook\b|"
+    r"Base directory for this skill:|Manual only\. |Tool loaded\.|\(Re-invocation of /|"
+    r"Skill /\S+ (?:is already|was) loaded|This came from another Claude session|"
+    r"Your response above was stopped by|Background \(from the session that|"
     + "|".join(re.escape(prefix) for prefix in HARNESS_PREFIXES if not prefix.startswith("<"))
     + r")"
 )
@@ -235,6 +245,8 @@ def human_spans(text: str, metadata: dict) -> list[tuple[int, int]]:
             end = start + notice.start()
         if text[start:end].strip():
             result.append((start, end))
+    if sum(end - start for start, end in result) > HUMAN_LIMIT:
+        return []
     return result
 
 

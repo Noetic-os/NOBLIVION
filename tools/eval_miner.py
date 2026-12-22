@@ -298,7 +298,8 @@ def check(data, miner=None):
         verdict = miner.check_results[case["lesson"]["id"]]
         # A failed check rejects the lesson in normal mining. Count missing
         # verdicts separately here so failures cannot inflate the detection rate.
-        detected = verdict["outcome"] == "rejected"
+        # Every planted error is an unsupported claim, so only that answer finds it.
+        detected = verdict.get("supported") == "no"
         caught[case["kind"]] += detected
         missing[case["kind"]] += verdict["outcome"] == "missing"
         checked.append({**case, "caught": detected, "check": verdict})
