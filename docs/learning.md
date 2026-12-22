@@ -428,7 +428,7 @@ Extraction contract version 2 keeps the same three levels. So its smallest piece
 is twice as large: about 3,000 characters of a 24,000-character window. Version
 1 windows of 12,000 characters had no `length` result in 32 measured calls.
 
-For a semantic or derivation call, a `Provider:length` result holds the exact
+For a semantic call, a `Provider:length` result holds the exact
 request. Automatic attempts with the same request remain deferred and make no
 model call. A deferral of this kind, and a `ContextDependencyDeferred`
 deferral, gives the attempt back at most 24 times per job (about one day at one
@@ -884,17 +884,25 @@ occur in one pass through a slice of n notes. Each unit can produce up to
 12 claims. Each claim can require one support call and one equivalence call.
 With 512 notes, the bound is 25,575 calls for one slice pass, or 51,150 including
 one format retry per call. Note revision changes can require additional calls.
-A proposal reply with twelve claims splits
+A proposal reply with twelve claims or a `Provider:length` result splits
 its unit into two halves, and each half is asked again. A half that also fills a
 reply splits again, so a unit of n notes gives at most 2n-1 units. A single note
-that still fills a reply is recorded as saturated and does not fail the job. A
+that still fills a reply or reaches the output limit is recorded as saturated
+and does not fail the job. A
 note with more than 32 supports, or one whose item is over the input limit, is
 recorded as omitted and does not fail the job. The job result counts the
 slices, the claims of every slice, and the saturated, overflow and omitted
 records. The support
 check and the equivalence check see only the unit the claim came from: the notes
 of that unit, and the active claims that cite one of them. A check that still
-does not fit the input limit is recorded as overflow and does not fail the job.
+does not fit the input limit or reaches the output limit is recorded as overflow
+and does not fail the job. A support overflow leaves the claim staged. An
+equivalence overflow leaves the supported claim active without merging it.
+This also applies when the format retry reaches the output limit. The job
+clears the request hold and format retry in the checkpoint that records the
+skip or split. Pending consolidate jobs from 0.1.54 and 0.1.55 can resume
+without sending the held request again. A refresh keeps limit records from
+unchanged units and checks affected claims again (NOBLIVION-294).
 So a claim that contradicts a note outside its unit can pass (NOBLIVION-284).
 Correction, supersession, exclusion, forgetting and root use-off synchronously
 withdraw transitive descendants before returning. Reads independently validate

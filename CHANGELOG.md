@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- Consolidate jobs continue when a proposal, support check or equivalence check reaches the model output limit. Split proposal units, record saturated single notes and skip checks with overflow. Resume jobs with a saved output-limit hold without sending the held request again (NOBLIVION-294).
+
 ## 0.1.55 - 2026-12-22
 
 - Consolidate jobs keep finished units when notes change, check current revisions before saving claims, and defer new notes to a later slice or pass. Keep note IDs and revisions in slice progress and load note text when needed. Ask again when the store refuses a saved answer. Protect merges with answered calls from cancellation by newer copies (NOBLIVION-294).
