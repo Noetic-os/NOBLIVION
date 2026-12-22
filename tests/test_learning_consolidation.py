@@ -1893,3 +1893,75 @@ def test_equivalence_answer_survives_a_revision_change_in_another_unit(ledgers, 
     assert provider.proposals() == [[a["note_id"]], [b["note_id"]], [b["note_id"]]]
     assert len([r for r in provider.requests if "candidate" in r]) == 1
     assert len([r for r in provider.requests if "claim" in r]) == 3
+
+
+def run_to_end(ledger, worker, ident):
+    for _ in range(6):
+        ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (ident,))
+        worker.run_once()
+        if job_progress(ledger, ident)[0] in ("done", "exhausted"):
+            break
+    return job_progress(ledger, ident)[0]
+
+
+def test_a_refused_support_answer_is_asked_again(ledgers):
+    class OneBadVerdict(SliceProvider):
+        bad = 0
+
+        def complete(self, messages, **kwargs):
+            response = super().complete(messages, **kwargs)
+            task = json.loads(messages[-1]["content"])
+            if "claim" in task and not self.bad:
+                self.bad = 1
+                # A note ID is not a claim ID, so the store refuses the verdict.
+                conflicts = [task["other_current_notes"][0]["note_id"]]
+                bad = verdict(task["claim"], relation="contradictory", conflicts=conflicts)
+                return ProviderResponse(json.dumps({"verdicts": [bad]}), 100)
+            return response
+
+    ledger, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = OneBadVerdict()
+    assert run_to_end(ledger, slice_worker(ledger, provider), ident) == "done"
+    assert provider.bad == 1
+    assert len(provider.proposals()) == 1
+
+
+def test_a_refused_equivalence_answer_is_asked_again(ledgers):
+    class OneBadEquivalence(EquivalenceProvider):
+        asked = 0
+
+        def complete(self, messages, **kwargs):
+            response = super().complete(messages, **kwargs)
+            if "candidate" in json.loads(messages[-1]["content"]):
+                self.asked += 1
+                if self.asked > 1:
+                    answer = json.loads(response.content)
+                    for relation in answer["relations"]:
+                        relation["relation"] = "distinct"
+                    return ProviderResponse(json.dumps(answer), 100)
+            return response
+
+    ledger, store = ledgers
+    text = "The cobalt otter service listens at 127.0.0.1:4317."
+    note = learn(ledger, 1, text)
+    claim = store.stage(
+        proposal(store, [note], statement=text, kind="explicit_statement"), "test", "demo"
+    )
+    store.admit(claim["claim_id"], verdict(claim))
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = OneBadEquivalence()
+    assert run_to_end(ledger, slice_worker(ledger, provider), ident) == "done"
+    assert provider.asked == 2
+
+
+def test_a_refresh_keeps_no_unit_when_the_stage_lacks_the_unit_of_a_claim(ledgers):
+    from noblivion.learning_synthesis import _new_stage, _note_item, _refresh_stage
+
+    ledger, store, *_ = seeded(ledgers)
+    items = {n["note_id"]: _note_item(store, n) for n in ledger.current_notes("test", "demo")}
+    snapshot = sorted([[n["note_id"], n["revision"]] for n in items.values()])
+    stage = _new_stage(store, items.values(), snapshot, "f")
+    stage.update(next_unit=1, staged=["old", "new"], unit_of={"new": [0]}, next_support=1)
+    _refresh_stage(store, stage, snapshot, items)
+    assert (stage["next_unit"], stage["next_support"], stage["staged"]) == (0, 0, [])

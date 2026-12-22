@@ -866,9 +866,12 @@ A consolidate job works through the notes of its folder in slices of at most
 512 notes, in note order. The job keeps the cursor of the next slice outside
 the stage. It also keeps the note IDs and revisions of the current slice.
 New notes can join a later slice or a later consolidate job. When a note
-changes, is removed or is superseded, the job refreshes only the units that contain that
-note. It keeps finished work from other units and reuses a saved support or
-equivalence answer when its complete request still matches. The commit
+changes or is superseded, the job refreshes only the units that contain that
+note. When a source is excluded or forgotten, the jobs that read it are
+cancelled and their progress is erased. The job keeps finished work from other
+units and reuses a saved support or equivalence answer when its complete
+request still matches. If the store refuses an answer, the job drops it and the
+next attempt asks again. The commit
 transaction checks the revisions of all notes in the frozen slice and the
 applicable claim revisions. The job loads note text from the current revisions
 and keeps only note IDs and revisions in the unit list. Jobs from 0.1.54 can

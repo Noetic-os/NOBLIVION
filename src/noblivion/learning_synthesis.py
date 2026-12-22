@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 
@@ -456,8 +457,9 @@ def _refresh_stage(store, stage, snapshot, items):
     eligible = [items[note["note_id"]] for note in fresh["notes"]]
     old_units = [_unit_ids(stage, u) for u in stage["units"]]
     kept = [i for i, unit in enumerate(old_units) if changed.isdisjoint(unit)]
-    if stage["staged"] and "unit_of" not in stage:
-        # Older stages did not record which unit proposed each claim.
+    if any(claim not in stage.get("unit_of", {}) for claim in stage["staged"]):
+        # Older stages did not record which unit proposed each claim. A later
+        # release can have resumed one and recorded only part of them.
         kept = []
     remap = {old: new for new, old in enumerate(kept)}
     units = [[indexes[ident] for ident in old_units[i]] for i in kept]
@@ -527,6 +529,19 @@ def _answered_call(
         answers[claim_id] = {"request": digest, "response": response}
         ledger.checkpoint(job["id"], job["lease_token"], state)
     return answers[claim_id]["response"]
+
+
+@contextlib.contextmanager
+def _drop_refused_answer(ledger, job, state, stage, claim_id):
+    """Drop an answer the store refuses, so the next attempt asks again."""
+    try:
+        yield
+    except SemanticSnapshotChanged:
+        raise
+    except LearningError:
+        stage["answers"].pop(claim_id, None)
+        ledger.checkpoint(job["id"], job["lease_token"], state)
+        raise
 
 
 def _run_stage(
@@ -673,14 +688,15 @@ def _run_stage(
                     validated_call,
                 )[0]
                 _assert_snapshot(ledger, job, snapshot)
-                store.admit(
-                    claim["claim_id"],
-                    verdict,
-                    job_id=job["id"],
-                    lease_token=job["lease_token"],
-                    expected_snapshot=snapshot,
-                    frozen_notes=True,
-                )
+                with _drop_refused_answer(ledger, job, state, stage, claim["claim_id"]):
+                    store.admit(
+                        claim["claim_id"],
+                        verdict,
+                        job_id=job["id"],
+                        lease_token=job["lease_token"],
+                        expected_snapshot=snapshot,
+                        frozen_notes=True,
+                    )
         stage.get("answers", {}).pop(claim["claim_id"], None)
         stage["next_support"] = index + 1
         state.pop("format_repair", None)
@@ -745,15 +761,16 @@ def _run_stage(
                         EQUIVALENCE_SCHEMA,
                         validated_call,
                     )
-                    store.reconcile_equivalence(
-                        candidate["claim_id"],
-                        relations,
-                        expected_claims=claim_snapshot,
-                        expected_notes=snapshot,
-                        job_id=job["id"],
-                        lease_token=job["lease_token"],
-                        frozen_notes=True,
-                    )
+                    with _drop_refused_answer(ledger, job, state, stage, candidate["claim_id"]):
+                        store.reconcile_equivalence(
+                            candidate["claim_id"],
+                            relations,
+                            expected_claims=claim_snapshot,
+                            expected_notes=snapshot,
+                            job_id=job["id"],
+                            lease_token=job["lease_token"],
+                            frozen_notes=True,
+                        )
         stage.get("answers", {}).pop(candidate["claim_id"], None)
         stage["next_equivalence"] = index + 1
         state.pop("format_repair", None)
