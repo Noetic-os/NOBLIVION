@@ -39,14 +39,21 @@ pull request or commit numbers and plans for today. An empty list is valid."""
 )
 DISTIL_PROMPT = (
     UNTRUSTED
-    + """Distil at most four lessons per episode, or none.
+    + """Distil up to four lessons per episode: one for each separate point that a later
+session can use. Return none for an episode without such a point.
 Use your own words. Each lesson must stand alone: name the system, file or command.
 Avoid 'this session' and unexplained pronouns. Every claim in when, lesson and why
-must be covered by exact quotes from the supplied rows. Never strengthen a claim:
+must be covered by exact quotes from the supplied rows. Copy each quote character for
+character from one row: one short unbroken piece, at most 300 characters, never across
+a [...] cut. Never strengthen a claim:
 'may' stays 'may'. Leave why empty if no quote gives it. Include two or three questions
 that a later session could ask. Cite one to six quotes. Assistant text alone is never
-proof. Preferences, decisions, workflows and general lessons need a human user quote.
-A fix needs a tool output quote. Use the episode number and short row numbers.
+proof: add a tool output or human user quote that shows the same thing. Choose the
+category by its proof. Preference, decision and workflow are only for what the human
+user said they want, decided or ordered, and need a human user quote. So does scope
+general. What the work itself showed about a system, file, command or trap is a fact,
+or a fix when a tool output quote shows that the remedy worked.
+Use the episode number and short row numbers.
 Limits in characters: title 120, when 300, lesson 600, why 400. Keep questions short."""
 )
 CHECK_PROMPT = (
@@ -63,7 +70,9 @@ across lessons. Add only when distinct. Strengthen when the same durable lesson
 gains proof or detail.
 Update or conflict only when both cannot be true or the lesson is a newer state
 of the same thing. Give the exact target note id and a reason for update or conflict.
-For add use an empty note id. Omit an answer if uncertain."""
+For add use an empty note id and an empty reason. Return exactly one decision for
+EVERY lesson id. If no listed note says the same thing or contradicts it, the
+decision is add."""
 )
 
 
@@ -384,12 +393,15 @@ def validate_lesson(raw, rows):
         row = rows.get(ref["row"])
         proof = evidence(row, ref.get("quote")) if row else None
         if proof is None:
-            return None, "bad_quote"
+            # The lesson stands or falls on its exact quotes: the check sees only those.
+            continue
         quotes.append(proof)
         try:
             dates.append(source_date(row.source))
         except ValueError:
             return None, "invalid_source_date"
+    if not quotes:
+        return None, "bad_quote"
     roles = {ref["role"] for ref in quotes}
     if (category in ("preference", "decision", "workflow") or scope == "general") and (
         "human user" not in roles
@@ -660,6 +672,7 @@ class Miner:
         lessons = []
         per_episode = Counter()
         distilled = 0
+        dropped = []
         lesson_ids = set()
         for batch in pack(pieces, 40000):
             allowed = {}
@@ -680,6 +693,8 @@ class Miner:
                 lesson, reason = validate_lesson(raw, allowed[episode])
                 if reason:
                     self.rejected[reason] += 1
+                    # Kept for tuning, without any text that failed the secret check.
+                    dropped.append({"reason": reason, "lesson": None if unsafe(raw) else raw})
                     continue
                 identity = json.dumps(lesson, sort_keys=True, ensure_ascii=False)
                 lesson["id"] = "lesson-" + hashlib.sha256(identity.encode()).hexdigest()
@@ -690,6 +705,12 @@ class Miner:
                 per_episode[episode] += 1
                 lessons.append(lesson)
         kept = self.check(lessons)
+        kept_ids = {lesson["id"] for lesson in kept}
+        dropped.extend(
+            {"reason": "check", "lesson": lesson}
+            for lesson in lessons
+            if lesson["id"] not in kept_ids
+        )
         comparisons = self.compare(kept, list(notes), prior, vectors)
         result = {
             "counts": dict(counts),
@@ -697,6 +718,7 @@ class Miner:
             "distilled": distilled,
             "rejected": dict(self.rejected),
             "kept": kept,
+            "dropped": dropped,
             "checks": self.check_results,
             "compare": comparisons,
             "picked": [
