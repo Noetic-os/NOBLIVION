@@ -863,13 +863,24 @@ Current note and claim snapshots are checked inside the merge transaction.
 Different applicability, contradictions and uncertain equivalence do not merge.
 
 A consolidate job works through the notes of its folder in slices of at most
-512 notes, in note order. The job progress keeps the cursor of the next slice
-outside the stage, so a changed note restarts only the current slice. The job
-is done when the last slice is done. At most 2n-1 proposal units can occur
-in a slice of n notes. Each unit can produce up to 12 claims. Each claim can
-require one support call and one equivalence call. With 512 notes, the bound
-is 25,575 calls for one slice pass, or 51,150 including one format retry per
-call. A changed note restarts the half-done slice, with earlier slices kept.
+512 notes, in note order. The job keeps the cursor of the next slice outside
+the stage. It also keeps the note IDs and revisions of the current slice.
+New notes can join a later slice or a later consolidate job. When a note
+changes, is removed or is superseded, the job refreshes only the units that contain that
+note. It keeps finished work from other units and reuses a saved support or
+equivalence answer when its complete request still matches. The commit
+transaction checks the revisions of all notes in the frozen slice and the
+applicable claim revisions. The job loads note text from the current revisions
+and keeps only note IDs and revisions in the unit list. Jobs from 0.1.54 can
+resume with their saved units. A newer queued copy waits for a merge with
+saved work, including work in its first slice. Further requests fold into one
+unstarted pending copy (NOBLIVION-294).
+
+The job is done when the last slice is done. At most 2n-1 proposal units can
+occur in one pass through a slice of n notes. Each unit can produce up to
+12 claims. Each claim can require one support call and one equivalence call.
+With 512 notes, the bound is 25,575 calls for one slice pass, or 51,150 including
+one format retry per call. Note revision changes can require additional calls.
 A proposal reply with twelve claims splits
 its unit into two halves, and each half is asked again. A half that also fills a
 reply splits again, so a unit of n notes gives at most 2n-1 units. A single note

@@ -84,6 +84,22 @@ def note_slice(notes, after=None, limit=None):
     return rest if limit is None else rest[:limit]
 
 
+def frozen_note_snapshot(ledger, project, root, expected):
+    """Check all the note revisions of a frozen slice, without adding new notes."""
+    ids = {ident for ident, _ in expected}
+    return sorted(
+        [
+            [row["note_id"], row["revision"]]
+            for row in ledger.conn.execute(
+                "SELECT note_id,revision FROM learning_notes WHERE project=? AND root=? "
+                "AND status='active'",
+                (project, root),
+            )
+            if row["note_id"] in ids
+        ]
+    )
+
+
 def support_id(reference):
     return text_hash(
         canonical_json(
@@ -440,6 +456,12 @@ class ConsolidationLedger:
             (claim_id, item["revision"], action, canonical_json(item), time.time()),
         )
 
+    def _note_snapshot(self, project, root, expected, after, frozen):
+        if frozen:
+            return frozen_note_snapshot(self.ledger, project, root, expected)
+        notes = note_slice(self.ledger.current_notes(project, root), after, self.settings.max_notes)
+        return sorted([[n["note_id"], n["revision"]] for n in notes])
+
     def admit(
         self,
         claim_id,
@@ -449,6 +471,7 @@ class ConsolidationLedger:
         lease_token=None,
         expected_snapshot=None,
         slice_after=None,
+        frozen_notes=False,
     ):
         """A distinct complete semantic verdict may admit a reference-valid claim."""
         with db.write_tx(self.conn):
@@ -456,12 +479,9 @@ class ConsolidationLedger:
                 self.ledger.validate_lease(job_id, lease_token)
             claim = self.inspect(claim_id)
             if expected_snapshot is not None:
-                notes = note_slice(
-                    self.ledger.current_notes(claim["project"], claim["root"]),
-                    slice_after,
-                    self.settings.max_notes,
+                current = self._note_snapshot(
+                    claim["project"], claim["root"], expected_snapshot, slice_after, frozen_notes
                 )
-                current = sorted([[n["note_id"], n["revision"]] for n in notes])
                 if current != expected_snapshot:
                     raise SemanticSnapshotChanged("complete semantic support snapshot changed")
             if claim["status"] != "staged":
@@ -520,6 +540,7 @@ class ConsolidationLedger:
         job_id=None,
         lease_token=None,
         slice_after=None,
+        frozen_notes=False,
     ):
         """Merge only independently supported claims with a complete semantic comparison.
 
@@ -532,10 +553,9 @@ class ConsolidationLedger:
                 self.ledger.validate_lease(job_id, lease_token)
             candidate = self.inspect(candidate_id)
             project, root = candidate["project"], candidate["root"]
-            notes = note_slice(
-                self.ledger.current_notes(project, root), slice_after, self.settings.max_notes
+            current_notes = self._note_snapshot(
+                project, root, expected_notes, slice_after, frozen_notes
             )
-            current_notes = sorted([[n["note_id"], n["revision"]] for n in notes])
             compared = {ident for ident, _ in expected_claims}
             current_claims = sorted(
                 [

@@ -7,7 +7,7 @@ import json
 import time
 
 from . import db
-from .learning_consolidation import ConsolidationLedger, note_slice
+from .learning_consolidation import ConsolidationLedger, frozen_note_snapshot, note_slice
 from .learning_extract import ResponseFormatError, ValidationError, contains_secret
 from .learning_values import (
     LearningError,
@@ -15,6 +15,7 @@ from .learning_values import (
     SemanticSnapshotChanged,
     canonical_json,
     text_hash,
+    validate_safe_text,
 )
 from .learning_worker import legacy_configuration, request_configuration
 
@@ -315,15 +316,19 @@ def run_derivation(ledger, job, validated_call):
                     (job["id"], source_id, index),
                 )
         # NOBLIVION-284: one slice of at most max_notes notes at a time. The
-        # cursor lives outside the stage, so a snapshot reset restarts only
-        # the current slice.
+        # cursor lives outside the stage. Once a slice starts, keep its membership
+        # while refreshing changed revisions (NOBLIVION-294).
         after = state.get("slice_after")
         rest = note_slice(current, after)
         part_notes = rest[: store.settings.max_notes]
-        snapshot = sorted([[n["note_id"], n["revision"]] for n in part_notes])
         stage = state.get("derivation")
+        if stage is not None:
+            members = {ident for ident, _ in stage["snapshot"]}
+            part_notes = [note for note in current if note["note_id"] in members]
+        snapshot = sorted([[n["note_id"], n["revision"]] for n in part_notes])
+        items = {note["note_id"]: _note_item(store, note) for note in part_notes}
         if stage is None:
-            stage = _new_stage(store, part_notes, snapshot, runtime_fingerprint)
+            stage = _new_stage(store, items.values(), snapshot, runtime_fingerprint)
             if len(rest) > len(part_notes):
                 last = part_notes[-1]
                 stage["slice_end"] = [last["logical_key"], last["note_id"]]
@@ -336,7 +341,7 @@ def run_derivation(ledger, job, validated_call):
             state,
             stage,
             snapshot,
-            after,
+            items,
             configuration,
             runtime_fingerprint,
             validated_call,
@@ -368,12 +373,9 @@ def run_derivation(ledger, job, validated_call):
     }
 
 
-def _new_stage(store, part_notes, snapshot, runtime_fingerprint):
-    """Units hold indexes into the slice notes, so a split adds no note copy."""
-    notes, units, omitted, part = [], [], [], []
-    for note in part_notes:
-        refs = store.note_supports(note)
-        item = {
+def _note_item(store, note):
+    return {
+        **{
             k: note[k]
             for k in (
                 "note_id",
@@ -384,52 +386,147 @@ def _new_stage(store, part_notes, snapshot, runtime_fingerprint):
                 "observed_at",
                 "effective_at",
             )
-        }
-        item["supports"] = refs
-        if (
-            len(canonical_json([item])) > store.settings.max_input_chars
-            or len(refs) > store.settings.max_supports
-        ):
-            omitted.append({"note_id": note["note_id"], "reason": "derivation support/input limit"})
-            continue
-        if (
-            part
-            and len(canonical_json([*(notes[i] for i in part), item]))
-            > store.settings.max_input_chars
-        ):
+        },
+        "supports": store.note_supports(note),
+    }
+
+
+def _pack_units(items, indexes, limit):
+    units, part = [], []
+    for index in indexes:
+        if part and len(canonical_json([items[i] for i in [*part, index]])) > limit:
             units.append(part)
             part = []
-        part.append(len(notes))
-        notes.append(item)
+        part.append(index)
     if part:
         units.append(part)
+    return units
+
+
+def _new_stage(store, note_items, snapshot, runtime_fingerprint):
+    """Keep note revisions in progress; get the text from those revisions on resume."""
+    items, omitted = [], []
+    for item in note_items:
+        if (
+            len(canonical_json([item])) > store.settings.max_input_chars
+            or len(item["supports"]) > store.settings.max_supports
+        ):
+            omitted.append({"note_id": item["note_id"], "reason": "derivation support/input limit"})
+            continue
+        items.append(item)
     return {
         "snapshot": snapshot,
         "fingerprint": runtime_fingerprint,
-        "notes": notes,
-        "units": units,
+        "notes": [{k: n[k] for k in ("note_id", "revision")} for n in items],
+        "units": _pack_units(items, range(len(items)), store.settings.max_input_chars),
         "unit_of": {},
         "next_unit": 0,
         "staged": [],
         "next_support": 0,
-        # A note over the support or input limit is omitted; it does not fail
-        # the job. Nothing writes deferred now; the key stays for readers.
+        # Keep the key for readers of earlier stages.
         "deferred": [],
         "omitted": omitted,
     }
 
 
-def _items(stage, unit):
-    """The note items of one unit. A stage of 0.1.48 or earlier holds the items."""
-    return [stage["notes"][i] for i in unit] if "notes" in stage else unit
+def _unit_ids(stage, unit):
+    """A stage of 0.1.48 or earlier holds the items in the units."""
+    notes = [stage["notes"][i] for i in unit] if "notes" in stage else unit
+    return [note["note_id"] for note in notes]
 
 
-def _claim_unit(stage, claim_id):
+def _items(stage, unit, items):
+    return [items[ident] for ident in _unit_ids(stage, unit)]
+
+
+def _claim_unit(stage, claim_id, items):
     """The notes of the unit that proposed the claim; every stage note when unknown."""
-    index = stage.get("unit_of", {}).get(claim_id)
-    if index is not None:
-        return _items(stage, stage["units"][index])
-    return list({n["note_id"]: n for u in stage["units"] for n in _items(stage, u)}.values())
+    indexes = stage.get("unit_of", {}).get(claim_id)
+    if indexes:
+        return _items(stage, stage["units"][indexes[0]], items)
+    return list({n["note_id"]: n for u in stage["units"] for n in _items(stage, u, items)}.values())
+
+
+def _refresh_stage(store, stage, snapshot, items):
+    """Keep the completed prefixes of unchanged units and claims."""
+    current = dict(snapshot)
+    changed = {ident for ident, revision in stage["snapshot"] if current.get(ident) != revision}
+    fresh = _new_stage(store, items.values(), snapshot, stage["fingerprint"])
+    indexes = {note["note_id"]: i for i, note in enumerate(fresh["notes"])}
+    eligible = [items[note["note_id"]] for note in fresh["notes"]]
+    old_units = [_unit_ids(stage, u) for u in stage["units"]]
+    kept = [i for i, unit in enumerate(old_units) if changed.isdisjoint(unit)]
+    if stage["staged"] and "unit_of" not in stage:
+        # Older stages did not record which unit proposed each claim.
+        kept = []
+    remap = {old: new for new, old in enumerate(kept)}
+    units = [[indexes[ident] for ident in old_units[i]] for i in kept]
+    next_unit = stage["next_unit"]
+    if next_unit not in remap:
+        stage.pop("proposals", None)
+    stage["next_unit"] = sum(i < next_unit for i in kept)
+
+    # Repack only affected units, including notes that now fit the input limits.
+    # An unchanged child of a split unit stays finished.
+    affected = [
+        [indexes[ident] for ident in unit if ident in indexes]
+        for i, unit in enumerate(old_units)
+        if i not in remap
+    ]
+    used = {ident for unit in old_units for ident in unit}
+    affected.append([i for ident, i in indexes.items() if ident not in used])
+    for unit in affected:
+        for part in _pack_units(eligible, unit, store.settings.max_input_chars):
+            if part not in units:
+                units.append(part)
+
+    previous = stage.get("unit_of", {})
+    unit_of = {
+        claim: [remap[i] for i in owners if i in remap] for claim, owners in previous.items()
+    }
+    unit_of = {claim: owners for claim, owners in unit_of.items() if owners}
+    stable = {claim for claim, owners in previous.items() if owners[0] in remap}
+    staged = stage["staged"]
+    for key in ("next_support", "next_equivalence"):
+        stage[key] = sum(claim in stable for claim in staged[: stage.get(key, 0)])
+    # A claim may have been proposed by both a changed split parent and an
+    # unchanged child. Keep its proposal, but check it in the child's context.
+    stage["staged"] = [claim for claim in staged if claim in stable] + [
+        claim for claim in staged if claim in unit_of and claim not in stable
+    ]
+    stage["unit_of"] = unit_of
+    for key in ("saturated", "rejected"):
+        if key in stage:
+            stage[key] = [
+                {**rec, "unit": remap[rec["unit"]]} for rec in stage[key] if rec["unit"] in remap
+            ]
+    if "overflow" in stage:
+        stage["overflow"] = [rec for rec in stage["overflow"] if rec["claim_id"] in stable]
+    if "answers" in stage:
+        stage["answers"] = {
+            claim: answer for claim, answer in stage["answers"].items() if claim in stable
+        }
+    stage.update(notes=fresh["notes"], units=units, snapshot=snapshot, omitted=fresh["omitted"])
+
+
+def _assert_snapshot(ledger, job, snapshot):
+    if frozen_note_snapshot(ledger, job["project"], job["root"], snapshot) != snapshot:
+        raise SemanticSnapshotChanged("slice support snapshot changed")
+
+
+def _answered_call(
+    ledger, job, state, stage, claim_id, messages, validate, step, schema, validated_call
+):
+    """Keep a validated answer across a failed commit fence, for the same request."""
+    digest = text_hash(canonical_json(messages))
+    answers = stage.setdefault("answers", {})
+    answer = answers.get(claim_id)
+    if answer is None or answer["request"] != digest:
+        response = validated_call(job, messages, validate, state, step, schema)
+        state.pop("format_repair", None)
+        answers[claim_id] = {"request": digest, "response": response}
+        ledger.checkpoint(job["id"], job["lease_token"], state)
+    return answers[claim_id]["response"]
 
 
 def _run_stage(
@@ -439,7 +536,7 @@ def _run_stage(
     state,
     stage,
     snapshot,
-    after,
+    items,
     configuration,
     runtime_fingerprint,
     validated_call,
@@ -453,13 +550,26 @@ def _run_stage(
         ledger.checkpoint(job["id"], job["lease_token"], state)
     if stage["fingerprint"] != runtime_fingerprint:
         raise ValidationError("derivation settings or support revisions changed")
+    if "unit_of" in stage:
+        # 0.1.54 recorded only the first unit that proposed a claim.
+        stage["unit_of"] = {
+            claim: [owners] if isinstance(owners, int) else owners
+            for claim, owners in stage["unit_of"].items()
+        }
     if stage["snapshot"] != snapshot:
-        # A note changed in the folder of this slice while the job waited:
-        # restart only the current slice (NOBLIVION-284).
-        raise SemanticSnapshotChanged("slice support snapshot changed")
+        _refresh_stage(store, stage, snapshot, items)
+        state.pop("format_repair", None)
+        ledger.checkpoint(job["id"], job["lease_token"], state)
+    elif "notes" in stage and any("statement" in n for n in stage["notes"]):
+        # Jobs from 0.1.54 kept the full note payload. The revisions still match.
+        stage["notes"] = [{k: n[k] for k in ("note_id", "revision")} for n in stage["notes"]]
+        ledger.checkpoint(job["id"], job["lease_token"], state)
+    # Check the reloaded text as well as the compact checkpoint and the final request.
+    used = {ident for unit in stage["units"] for ident in _unit_ids(stage, unit)}
+    validate_safe_text(canonical_json([item for ident, item in items.items() if ident in used]))
     index = stage["next_unit"]
     while index < len(stage["units"]):
-        unit = _items(stage, stage["units"][index])
+        unit = _items(stage, stage["units"][index], items)
         if "proposals" not in stage:
             stage["proposals"] = validated_call(
                 job,
@@ -475,6 +585,7 @@ def _run_stage(
             state.pop("format_repair", None)
             ledger.checkpoint(job["id"], job["lease_token"], state)
         proposals = stage["proposals"]
+        _assert_snapshot(ledger, job, snapshot)
         for number, proposal in enumerate(proposals):
             try:
                 claim = store.stage(
@@ -494,7 +605,9 @@ def _run_stage(
                 continue
             if claim["claim_id"] not in stage["staged"]:
                 stage["staged"].append(claim["claim_id"])
-            stage.setdefault("unit_of", {}).setdefault(claim["claim_id"], index)
+            owners = stage.setdefault("unit_of", {}).setdefault(claim["claim_id"], [])
+            if index not in owners:
+                owners.append(index)
         if len(proposals) == store.settings.max_claims:
             # A full reply may have cut claims off: ask each half again. A
             # half that also fills a reply splits again, so a unit of n notes
@@ -503,7 +616,9 @@ def _run_stage(
             whole = stage["units"][index]
             if len(whole) > 1:
                 half = len(whole) // 2
-                stage["units"] += [whole[:half], whole[half:]]
+                for part in (whole[:half], whole[half:]):
+                    if part not in stage["units"]:
+                        stage["units"].append(part)
             else:
                 stage.setdefault("saturated", []).append(
                     {"unit": index, "reason": "synthesis proposal saturation"}
@@ -534,7 +649,7 @@ def _run_stage(
                 },
                 "other_current_notes": [
                     {k: n[k] for k in ("note_id", "revision", "statement", "observed_at")}
-                    for n in _claim_unit(stage, claim["claim_id"])
+                    for n in _claim_unit(stage, claim["claim_id"], items)
                 ],
             }
             if len(canonical_json(task)) > store.settings.max_input_chars:
@@ -542,38 +657,31 @@ def _run_stage(
                     {"claim_id": claim["claim_id"], "reason": "complete support input limit"}
                 )
             else:
-                verdict = validated_call(
+                verdict = _answered_call(
+                    ledger,
                     job,
+                    state,
+                    stage,
+                    claim["claim_id"],
                     [
                         {"role": "system", "content": SUPPORT_PROMPT},
                         {"role": "user", "content": canonical_json(task)},
                     ],
                     lambda raw, claim=claim: _verdict(raw, claim),
-                    state,
                     f"synthesis:support:{index}",
                     SUPPORT_SCHEMA,
+                    validated_call,
                 )[0]
-                notes = ledger.current_notes(job["project"], job["root"])
-                if (
-                    sorted(
-                        [
-                            [n["note_id"], n["revision"]]
-                            for n in note_slice(notes, after, store.settings.max_notes)
-                        ]
-                    )
-                    != snapshot
-                ):
-                    raise SemanticSnapshotChanged(
-                        "derivation support changed during semantic check"
-                    )
+                _assert_snapshot(ledger, job, snapshot)
                 store.admit(
                     claim["claim_id"],
                     verdict,
                     job_id=job["id"],
                     lease_token=job["lease_token"],
                     expected_snapshot=snapshot,
-                    slice_after=after,
+                    frozen_notes=True,
                 )
+        stage.get("answers", {}).pop(claim["claim_id"], None)
         stage["next_support"] = index + 1
         state.pop("format_repair", None)
         ledger.checkpoint(job["id"], job["lease_token"], state)
@@ -582,7 +690,7 @@ def _run_stage(
         if candidate["status"] == "active":
             # Compare with the active claims that cite a note of the
             # candidate's unit (NOBLIVION-284).
-            unit_ids = {n["note_id"] for n in _claim_unit(stage, candidate["claim_id"])}
+            unit_ids = {n["note_id"] for n in _claim_unit(stage, candidate["claim_id"], items)}
             active = [
                 c
                 for c in (
@@ -622,16 +730,20 @@ def _run_stage(
                         }
                     )
                 else:
-                    relations = validated_call(
+                    relations = _answered_call(
+                        ledger,
                         job,
+                        state,
+                        stage,
+                        candidate["claim_id"],
                         [
                             {"role": "system", "content": EQUIVALENCE_PROMPT},
                             {"role": "user", "content": canonical_json(task)},
                         ],
                         lambda raw, targets=targets: _equivalence(raw, targets),
-                        state,
                         f"synthesis:equivalence:{index}",
                         EQUIVALENCE_SCHEMA,
+                        validated_call,
                     )
                     store.reconcile_equivalence(
                         candidate["claim_id"],
@@ -640,8 +752,10 @@ def _run_stage(
                         expected_notes=snapshot,
                         job_id=job["id"],
                         lease_token=job["lease_token"],
-                        slice_after=after,
+                        frozen_notes=True,
                     )
+        stage.get("answers", {}).pop(candidate["claim_id"], None)
         stage["next_equivalence"] = index + 1
         state.pop("format_repair", None)
         ledger.checkpoint(job["id"], job["lease_token"], state)
+    _assert_snapshot(ledger, job, snapshot)

@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- Consolidate jobs keep finished units when notes change, check current revisions before saving claims, and defer new notes to a later slice or pass. Keep note IDs and revisions in slice progress and load note text when needed. Protect merges with answered calls from cancellation by newer copies (NOBLIVION-294).
+
 ## 0.1.54 - 2026-12-22
 
 - The learning night alert no longer appears after a night with only successful merges or only cancelled jobs (NOBLIVION-294).

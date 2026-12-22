@@ -439,7 +439,8 @@ def test_complete_support_snapshot_fenced_against_uncited_concurrent_writer(ledg
 
 
 def test_admission_barrier_rechecks_snapshot_inside_transaction(ledgers, tmp_path, monkeypatch):
-    ledger, store, _, _, claim = seeded(ledgers)
+    ledger, store, a, b, _ = seeded(ledgers)
+    claim = store.stage(proposal(store, [a]), "test", "demo")
     ledger.enqueue_derivation("test", "demo", "B")
     original = ConsolidationLedger.admit
     injected = []
@@ -448,16 +449,26 @@ def test_admission_barrier_rechecks_snapshot_inside_transaction(ledgers, tmp_pat
         if not injected:
             other = db.open_db(tmp_path / "store.db")
             try:
-                learn(LearningLedger(other), 3, "The cobalt service now uses port 443.")
+                LearningLedger(other).edit(b["note_id"], b["revision"], title="Updated fact")
             finally:
                 other.close()
             injected.append(True)
         return original(self, *args, **kwargs)
 
+    class OneSupportProvider(ScriptedProvider):
+        def complete(self, messages, **kwargs):
+            response = super().complete(messages, **kwargs)
+            data = json.loads(messages[-1]["content"])
+            if "notes" in data:
+                answer = json.loads(response.content)
+                answer["claims"][0]["support_ids"] = [store.note_supports(a)[0]["support_id"]]
+                return ProviderResponse(json.dumps(answer), 100)
+            return response
+
     monkeypatch.setattr(ConsolidationLedger, "admit", barrier)
     worker = LearningWorker(
         ledger,
-        ScriptedProvider(),
+        OneSupportProvider(),
         WorkerSettings(),
         BudgetLimits(max_calls=10, max_tokens=500000, max_seconds=1000),
     )
@@ -1400,41 +1411,38 @@ def test_the_support_check_holds_only_the_notes_of_the_claim_unit(ledgers, monke
     assert job_progress(ledger, ident)[0] == "done"
 
 
-def test_a_snapshot_reset_restarts_only_the_current_slice(ledgers, monkeypatch):
+def test_a_changed_note_restarts_only_its_unit_in_the_current_slice(ledgers, monkeypatch):
     ledger, _, _, _, _ = seeded(ledgers)
     with_settings(monkeypatch, max_notes=1)
     ident = ledger.enqueue_derivation("test", "demo", "B")
     order = [n["note_id"] for n in ledger.current_notes("test", "demo")]
 
-    class ForgettingProvider(SliceProvider):
+    class ChangingProvider(SliceProvider):
         def complete(self, messages, **kwargs):
             data = json.loads(messages[-1]["content"])
-            added = getattr(self, "added", None)
             if (
-                not added
+                not getattr(self, "changed", None)
                 and "claim" in data
                 and data["other_current_notes"][0]["note_id"] == order[1]
             ):
-                # A new note between the two slices joins the current slice.
-                self.added = learn(ledger, 15, "The cobalt otter service logs to stderr.")
+                self.changed = ledger.edit(order[1], 1, title="Updated fact")
             return super().complete(messages, **kwargs)
 
-    provider = ForgettingProvider()
+    provider = ChangingProvider()
     worker = slice_worker(ledger, provider)
     first = worker.run_once()
     assert first.get("error") == "SemanticSnapshotChanged", first
     status, progress = job_progress(ledger, ident)
-    assert "derivation" not in progress and progress["slices_done"] == 1
+    assert status == "pending" and progress["slices_done"] == 1
+    assert progress["derivation"]["next_unit"] == 1
     ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (ident,))
     second = worker.run_once()
     assert second["status"] == "done", (second, job_progress(ledger, ident))
-    # The finished first slice was not asked again; the current slice restarted.
-    added = provider.added["note_id"]
-    assert provider.proposals() == [[order[0]], [order[1]], [added], [order[1]]]
-    assert job_progress(ledger, ident)[1]["slices_done"] == 3
+    assert provider.proposals() == [[order[0]], [order[1]], [order[1]]]
+    assert job_progress(ledger, ident)[1]["slices_done"] == 2
 
 
-def test_a_note_added_between_runs_restarts_only_the_current_slice(ledgers, monkeypatch):
+def test_a_note_added_between_runs_waits_for_a_later_slice_or_pass(ledgers, monkeypatch):
     ledger, _, _, _, _ = seeded(ledgers)
     with_settings(monkeypatch, max_notes=1)
     ident = ledger.enqueue_derivation("test", "demo", "B")
@@ -1444,19 +1452,12 @@ def test_a_note_added_between_runs_restarts_only_the_current_slice(ledgers, monk
     assert worker.run_once()["status"] in {"pending", "failed"}
     status, progress = job_progress(ledger, ident)
     assert progress["slices_done"] == 1 and "derivation" in progress
-    # The job waits in slice 2; a new note joins the folder of that slice.
-    added = learn(ledger, 15, "The cobalt otter service logs to stderr.")["note_id"]
-    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (ident,))
-    first = worker.run_once()
-    assert first.get("error") == "SemanticSnapshotChanged", (first, job_progress(ledger, ident))
-    status, progress = job_progress(ledger, ident)
-    assert "derivation" not in progress and progress["slices_done"] == 1
+    learn(ledger, 15, "The cobalt otter service logs to stderr.")
     ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (ident,))
     second = worker.run_once()
     assert second["status"] == "done", (second, job_progress(ledger, ident))
-    # The finished first slice was not asked again; the current slice restarted.
-    assert provider.proposals() == [[order[0]], [order[1]], [added], [order[1]]]
-    assert job_progress(ledger, ident)[1]["slices_done"] == 3
+    assert provider.proposals() == [[order[0]], [order[1]], [order[1]]]
+    assert job_progress(ledger, ident)[1]["slices_done"] == 2
 
 
 def test_a_retried_stage_of_0_1_48_with_deferred_limit_records_finishes(ledgers):
@@ -1634,6 +1635,7 @@ def test_merge_with_a_slice_cursor_precedes_a_fresh_copy(ledgers, monkeypatch, t
                 and "claim" in data
                 and data["other_current_notes"][0]["note_id"] == order[4]
             ):
+                ledger.edit(order[4], 1, title="Updated fact")
                 self.added = learn(ledger, 45, "The cobalt otter service logs to stderr.")
                 self.copy = ledger.enqueue_derivation("test", "demo", "C")
             return super().complete(messages, **kwargs)
@@ -1643,7 +1645,7 @@ def test_merge_with_a_slice_cursor_precedes_a_fresh_copy(ledgers, monkeypatch, t
     assert worker.run_once()["error"] == "SemanticSnapshotChanged"
     status, progress = job_progress(ledger, merge)
     assert status == "pending" and progress["slices_done"] == 4
-    assert "derivation" not in progress and progress["slice_after"]
+    assert "derivation" in progress and progress["slice_after"]
     assert provider.copy != merge
     ledger.conn.execute(
         "UPDATE learning_jobs SET next_attempt=? WHERE id=?", (time.time() + 60, merge)
@@ -1652,5 +1654,242 @@ def test_merge_with_a_slice_cursor_precedes_a_fresh_copy(ledgers, monkeypatch, t
     ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0")
     result = worker.run_once()
     assert result["job_id"] == merge and result["status"] == "done"
-    assert provider.proposals() == [*[[n] for n in order], [provider.added["note_id"]], [order[4]]]
-    assert job_progress(ledger, merge)[1]["slices_done"] == 6
+    assert provider.proposals() == [*[[n] for n in order], [order[4]]]
+    assert job_progress(ledger, merge)[1]["slices_done"] == 5
+
+
+def test_first_slice_keeps_answered_calls_when_a_lesson_queues_a_copy(
+    ledgers, monkeypatch, tmp_path
+):
+    from noblivion.learning_runtime import PooledLedger
+    from test_learning_night_window import manual_pool
+    from test_learning_parallel import FakeStore
+
+    ledger, store, a, b, _ = seeded(ledgers)
+    # Force two proposal units in the same slice.
+    from noblivion.learning_synthesis import _note_item
+    from noblivion.learning_values import canonical_json
+
+    items = [_note_item(store, n) for n in (a, b)]
+    with_settings(monkeypatch, max_input_chars=len(canonical_json(items)) - 1)
+    merge = ledger.enqueue_derivation("test", "demo", "B")
+    (tmp_path / "pool").mkdir()
+    pool = manual_pool(FakeStore(tmp_path / "pool"))
+
+    class AddingProvider(SliceProvider):
+        def complete(self, messages, **kwargs):
+            data = json.loads(messages[-1]["content"])
+            if "claim" in data and not getattr(self, "copy", None):
+                # Both proposal calls have finished. Save a lesson before admission.
+                self.added = learn(ledger, 15, "The cobalt otter service logs to stderr.")
+                self.copy = ledger.enqueue_derivation("test", "demo", "C")
+            return super().complete(messages, **kwargs)
+
+    provider = AddingProvider()
+    worker = slice_worker(PooledLedger(ledger.conn, pool), provider)
+    result = worker.run_once()
+    assert provider.copy != merge
+    # Rotation may prefer the newer copy while the older merge waits.
+    next_result = worker.run_once()
+    assert job_progress(ledger, merge)[0] in {"pending", "done"}, (result, next_result)
+    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0")
+    if result["status"] != "done":
+        assert worker.run_once()["job_id"] == merge
+    assert job_progress(ledger, merge)[0] == "done"
+    assert provider.proposals() == [[a["note_id"]], [b["note_id"]]]
+    assert job_progress(ledger, provider.copy)[0] == "pending"
+
+
+@pytest.mark.parametrize("change", ["edit", "supersede"])
+def test_first_slice_reuses_an_unaffected_answer_and_refreshes_only_changed_units(
+    ledgers, monkeypatch, tmp_path, change
+):
+    from noblivion.learning_runtime import PooledLedger
+    from noblivion.learning_synthesis import _note_item
+    from noblivion.learning_values import canonical_json
+    from test_learning_night_window import manual_pool
+    from test_learning_parallel import FakeStore
+
+    ledger, store, a, b, _ = seeded(ledgers)
+    items = [_note_item(store, n) for n in (a, b)]
+    with_settings(monkeypatch, max_input_chars=len(canonical_json(items)) - 1)
+    merge = ledger.enqueue_derivation("test", "demo", "B")
+    (tmp_path / "pool").mkdir()
+    pool = manual_pool(FakeStore(tmp_path / "pool"))
+
+    class ChangingProvider(SliceProvider):
+        def complete(self, messages, **kwargs):
+            data = json.loads(messages[-1]["content"])
+            if "claim" in data and not getattr(self, "copy", None):
+                assert data["other_current_notes"][0]["note_id"] == a["note_id"]
+                if change == "edit":
+                    ledger.edit(b["note_id"], b["revision"], title="Updated fact")
+                else:
+                    learn(
+                        ledger,
+                        3,
+                        "The cobalt otter service binds to a new address.",
+                        extra={
+                            "action": "supersede",
+                            "note_id": b["note_id"],
+                            "expected_revision": b["revision"],
+                            "logical_key": b["logical_key"],
+                        },
+                    )
+                self.copy = ledger.enqueue_derivation("test", "demo", "C")
+                assert ledger.enqueue_derivation("test", "demo", "D") == self.copy
+            return super().complete(messages, **kwargs)
+
+    provider = ChangingProvider()
+    worker = slice_worker(PooledLedger(ledger.conn, pool), provider)
+    assert worker.run_once()["error"] == "SemanticSnapshotChanged"
+    status, progress = job_progress(ledger, merge)
+    stage = progress["derivation"]
+    assert status == "pending" and stage["next_unit"] == 2
+    assert stage["next_support"] == 0 and len(stage["answers"]) == 1
+    assert all(set(note) == {"note_id", "revision"} for note in stage["notes"])
+    # The affected claim cannot pass admission on its previous note revision.
+    assert (
+        ledger.conn.execute(
+            "SELECT count(*) FROM learning_claims WHERE status='active'"
+        ).fetchone()[0]
+        == 0
+    )
+    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=1e12 WHERE id=?", (merge,))
+    assert PooledLedger(ledger.conn, pool).claim("waiting") is None
+    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (merge,))
+    result = worker.run_once()
+    assert result["job_id"] == merge and result["status"] == "done"
+    expected = [[a["note_id"]], [b["note_id"]]]
+    if change == "edit":
+        expected.append([b["note_id"]])
+    assert provider.proposals() == expected
+    checks = [r for r in provider.requests if "claim" in r]
+    assert sum(r["other_current_notes"][0]["note_id"] == a["note_id"] for r in checks) == 1
+    assert len(checks) == (2 if change == "edit" else 1)
+    active = ledger.conn.execute(
+        "SELECT claim_id FROM learning_claims WHERE status='active'"
+    ).fetchall()
+    assert len(active) == (2 if change == "edit" else 1)
+    for (claim_id,) in active:
+        store.validate_supports(store.inspect(claim_id)["supports"], "test", "demo")
+    assert job_progress(ledger, provider.copy)[0] == "pending"
+
+
+def test_resume_a_0_1_54_stage_with_full_note_items(ledgers):
+    from noblivion.learning_synthesis import _note_item
+
+    ledger, store, _, _, _ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = ScriptedProvider(fail_second=True)
+    worker = slice_worker(ledger, provider)
+    assert worker.run_once()["status"] in {"pending", "failed"}
+    _, progress = job_progress(ledger, ident)
+    notes = {n["note_id"]: _note_item(store, n) for n in ledger.current_notes("test", "demo")}
+    stage = progress["derivation"]
+    stage["notes"] = [notes[n["note_id"]] for n in stage["notes"]]
+    stage["unit_of"] = {claim: owners[0] for claim, owners in stage["unit_of"].items()}
+    ledger.conn.execute(
+        "UPDATE learning_jobs SET progress=?,next_attempt=0 WHERE id=?",
+        (json.dumps(progress), ident),
+    )
+    assert worker.run_once()["status"] == "done"
+    assert provider.calls == 3
+    assert all(
+        set(n) == {"note_id", "revision"}
+        for n in job_progress(ledger, ident)[1]["derivation"]["notes"]
+    )
+
+
+def test_a_merge_that_lost_its_stage_in_0_1_54_is_still_started(ledgers):
+    ledger, _, _, _, _ = seeded(ledgers)
+    merge = ledger.enqueue_derivation("test", "demo", "B")
+    ledger.conn.execute(
+        "UPDATE learning_jobs SET progress=?,next_attempt=1e12 WHERE id=?",
+        (json.dumps({"provider_metrics": {"calls": 2}}), merge),
+    )
+    copy = ledger.enqueue_derivation("test", "demo", "C")
+    assert copy != merge
+    assert ledger.enqueue_derivation("test", "demo", "D") == copy
+    assert ledger.claim("waiting", window_start=time.time() - 60, merge_quota=4320) is None
+    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (merge,))
+    assert ledger.claim("waiting", window_start=time.time() - 60, merge_quota=4320)["id"] == merge
+    assert job_progress(ledger, copy)[0] == "pending"
+
+
+def test_a_finished_split_child_keeps_its_claim_when_the_parent_loses_a_note(ledgers):
+    ledger, store, a, b, _ = seeded(ledgers)
+    merge = ledger.enqueue_derivation("test", "demo", "B")
+
+    class SplitProvider(SliceProvider):
+        def complete(self, messages, **kwargs):
+            data = json.loads(messages[-1]["content"])
+            if "claim" in data and not getattr(self, "changed", None):
+                self.changed = learn(
+                    ledger,
+                    3,
+                    "The cobalt otter service binds to a new address.",
+                    extra={
+                        "action": "supersede",
+                        "note_id": b["note_id"],
+                        "expected_revision": b["revision"],
+                        "logical_key": b["logical_key"],
+                    },
+                )
+            response = super().complete(messages, **kwargs)
+            if "notes" in data and len(data["notes"]) == 2:
+                claim = json.loads(response.content)["claims"][0]
+                claim["support_ids"] = [store.note_supports(a)[0]["support_id"]]
+                return ProviderResponse(json.dumps({"claims": [claim] * 12}), 100)
+            return response
+
+    provider = SplitProvider()
+    worker = slice_worker(ledger, provider)
+    assert worker.run_once()["error"] == "SemanticSnapshotChanged"
+    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (merge,))
+    assert worker.run_once()["status"] == "done"
+    assert provider.proposals() == [[a["note_id"], b["note_id"]], [a["note_id"]], [b["note_id"]]]
+    claim = store.stage(proposal(store, [a]), "test", "demo")
+    assert claim["status"] == "active"
+    checks = [r for r in provider.requests if "claim" in r]
+    assert len(checks) == 2
+    assert [n["note_id"] for n in checks[1]["other_current_notes"]] == [a["note_id"]]
+
+
+def test_equivalence_answer_survives_a_revision_change_in_another_unit(ledgers, monkeypatch):
+    from noblivion.learning_synthesis import _note_item
+    from noblivion.learning_values import canonical_json
+
+    ledger, store = ledgers
+    a = learn(ledger, 1, "The cobalt otter service listens on port 4317.")
+    b = learn(
+        ledger, 2, "The cobalt otter worker records " + "request details and status codes, " * 20
+    )
+    target = store.stage(
+        proposal(store, [a], statement="The cobalt otter service has loopback port 4317."),
+        "test",
+        "demo",
+    )
+    store.admit(target["claim_id"], verdict(target))
+    items = [_note_item(store, n) for n in (a, b)]
+    with_settings(monkeypatch, max_input_chars=len(canonical_json(items)) - 1)
+    merge = ledger.enqueue_derivation("test", "demo", "B")
+
+    class ChangingProvider(SliceProvider):
+        def complete(self, messages, **kwargs):
+            data = json.loads(messages[-1]["content"])
+            if "candidate" in data and not getattr(self, "changed", None):
+                self.changed = ledger.edit(b["note_id"], b["revision"], title="Updated fact")
+            return super().complete(messages, **kwargs)
+
+    provider = ChangingProvider()
+    worker = slice_worker(ledger, provider)
+    assert worker.run_once()["error"] == "SemanticSnapshotChanged"
+    _, progress = job_progress(ledger, merge)
+    assert progress["derivation"]["next_support"] == 2
+    assert len(progress["derivation"]["answers"]) == 1
+    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (merge,))
+    assert worker.run_once()["status"] == "done"
+    assert provider.proposals() == [[a["note_id"]], [b["note_id"]], [b["note_id"]]]
+    assert len([r for r in provider.requests if "candidate" in r]) == 1
+    assert len([r for r in provider.requests if "claim" in r]) == 3

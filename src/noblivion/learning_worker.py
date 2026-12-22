@@ -1428,7 +1428,8 @@ class LearningWorker:
             # Any other cause (the note set did not change) drops the stage.
             if job.get("kind", "extract") != "extract":
                 # A derivation keeps its own copy of the progress. Its stored
-                # row holds the slice cursor, which must survive (NOBLIVION-284).
+                # row holds the slice cursor and finished units. Keep the stage
+                # so the next run can refresh changed units (NOBLIVION-294).
                 row = self.ledger.conn.execute(
                     "SELECT progress FROM learning_jobs WHERE id=?", (ident,)
                 ).fetchone()
@@ -1438,7 +1439,6 @@ class LearningWorker:
                 self._semantic_snapshot(job)
             ):
                 state.pop("semantic", None)
-            state.pop("derivation", None)
             state.pop("format_repair", None)
             self.ledger.checkpoint(ident, lease, state)
             self.ledger.defer(ident, lease, retry_delay=1, error="SemanticSnapshotChanged")

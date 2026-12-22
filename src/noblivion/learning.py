@@ -40,10 +40,11 @@ SOURCES_CHANGED = "job sources missing or changed"
 # UPDATE learning_jobs SET status='pending',last_error='' WHERE last_error=<this>.
 FOLD_REASON = "folded into the leased consolidate job (NOBLIVION-269)"
 # A consolidate job that has done no work (NOBLIVION-294): no derivation,
-# completed slice cursor or attempt.
+# completed slice cursor, call or attempt.
 _UNSTARTED = (
     "attempts=0 AND json_extract(progress,'$.derivation') IS NULL "
-    "AND json_extract(progress,'$.slice_after') IS NULL"
+    "AND json_extract(progress,'$.slice_after') IS NULL "
+    "AND coalesce(json_extract(progress,'$.provider_metrics.calls'),0)=0"
 )
 # Output token counts per job in provider_metrics (NOBLIVION-261). output_calls
 # and reasoning_calls count the calls that reported each count.
@@ -666,6 +667,7 @@ class LearningLedger:
                     and not row["attempts"]
                     and "derivation" not in progress
                     and "slice_after" not in progress
+                    and not progress.get("provider_metrics", {}).get("calls")
                 ):
                     self.conn.execute(
                         "UPDATE learning_jobs SET status='cancelled',last_error=?,updated_at=? "
