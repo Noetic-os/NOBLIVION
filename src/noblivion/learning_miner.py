@@ -41,14 +41,21 @@ DISTIL_PROMPT = (
     UNTRUSTED
     + """Distil up to four lessons per episode: one for each separate point that a later
 session can use. Return none for an episode without such a point.
+A lesson says how something works, why it failed, what fixed it or what must be done.
+A state seen at one moment is not a lesson: file permissions or owners, sizes, counts,
+an unset variable, a running job, one failed request, the status of a pull request.
 Use your own words. Each lesson must stand alone: name the system, file or command.
 Avoid 'this session' and unexplained pronouns. Every claim in when, lesson and why
-must be covered by exact quotes from the supplied rows. Copy each quote character for
+must be covered by exact quotes from the supplied rows. First choose the quotes, then
+write only what they show: leave out each step, name, number, option or effect that no
+quote shows. A short lesson with full proof is better than a long one. Copy each quote character for
 character from one row: one short unbroken piece, at most 300 characters, never across
 a [...] cut. Never strengthen a claim:
 'may' stays 'may'. Leave why empty if no quote gives it. Include two or three questions
 that a later session could ask. Cite one to six quotes. Assistant text alone is never
-proof: add a tool output or human user quote that shows the same thing. Choose the
+proof: at least one quote must come from a tool output or human user row that shows the
+same thing. If an assistant row states a result, find the tool output it came from and
+quote that. If there is none, skip the lesson. Choose the
 category by its proof. Preference, decision and workflow are only for what the human
 user said they want, decided or ordered, and need a human user quote. So does scope
 general. What the work itself showed about a system, file, command or trap is a fact,
@@ -60,18 +67,26 @@ CHECK_PROMPT = (
     UNTRUSTED
     + """Check each lesson using only its quotes and their roles.
 Look for an unsupported claim FIRST. Name that claim in reason if unsupported.
-Say no when in doubt. Is every claim supported? Is the lesson clear on its own,
-lasting across sessions, and useful to a later session? Answer yes or no for each."""
+Say no when in doubt. Answer yes or no for each:
+supported: do the quotes show every claim?
+clear: can a reader who did not see the session understand it?
+lasting: will it still hold in a month? Say no for a state seen at one moment, such as
+file permissions, sizes, counts, an unset variable, an outage, a rate limit or the
+status of one pull request, job or branch.
+useful: would it change what a later session does? Say no for a detail that one simple
+command shows, such as a path, an owner or a user name, and for common knowledge.
+Give a short reason for every no."""
 )
 COMPARE_PROMPT = (
     UNTRUSTED
-    + """Compare each lesson with the notes listed in its target_ids. The notes are shared
-across lessons. Add only when distinct. Strengthen when the same durable lesson
-gains proof or detail.
+    + """Compare each lesson with the targets listed in its target_ids, and with nothing else.
+A target id that starts with N is a note. One that starts with L is another lesson in
+this request. Notes are shared across lessons. Add only when distinct. Strengthen when
+the same durable lesson gains proof or detail.
 Update or conflict only when both cannot be true or the lesson is a newer state
-of the same thing. Give the exact target note id and a reason for update or conflict.
-For add use an empty note id and an empty reason. Return exactly one decision for
-EVERY lesson id. If no listed note says the same thing or contradicts it, the
+of the same thing. Put the target id in note, and give a reason for update or conflict.
+For add use an empty note and an empty reason. Return exactly one decision for
+EVERY lesson id. If no listed target says the same thing or contradicts it, the
 decision is add."""
 )
 
@@ -442,14 +457,15 @@ def unique_answer(items, ident):
 
 
 def comparison_payload(requests):
-    """Share note text across the lessons in a comparison call."""
+    """Share note text across the lessons in a call, and send each lesson only once."""
     notes = {}
     lessons = []
     for request in requests:
         targets = {note["id"]: note for note in request["notes"]}
         notes.update(targets)
         lessons.append({**request["lesson"], "target_ids": list(targets)})
-    return {"lessons": lessons, "notes": list(notes.values())}
+    own = {lesson["id"] for lesson in lessons}
+    return {"lessons": lessons, "notes": [n for key, n in notes.items() if key not in own]}
 
 
 def comparison_groups(view, pool):
@@ -606,7 +622,9 @@ class Miner:
         selection = nearest_targets(decisions, notes, vectors)
         targets = {str(note["note_id"]): note for note in notes}
         requests = []
-        results = {lesson["id"]: [] for lesson in lessons}
+        # The model garbles long ids, so a call uses L1, L2 for lessons and N1, N2 for notes.
+        short = {lesson["id"]: f"L{i}" for i, lesson in enumerate(lessons, 1)}
+        results = {key: [] for key in short.values()}
         for i, lesson in enumerate(lessons):
             earlier = [*prior, *lessons[:i]]
             pool = [
@@ -624,7 +642,11 @@ class Miner:
                 for item in earlier
                 if item["scope"] == lesson["scope"] and item["id"] != lesson["id"]
             )
-            requests.append(comparison_groups(lesson_view(lesson), pool))
+            for note in pool:
+                note["id"] = short.setdefault(note["id"], f"N{len(short) - len(lessons) + 1}")
+            view = {**lesson_view(lesson), "id": short[lesson["id"]]}
+            requests.append(comparison_groups(view, pool))
+        full = {key: ident for ident, key in short.items()}
         for batch in comparison_batches(requests):
             answers = self.call(
                 "compare", COMPARE_PROMPT, comparison_payload(batch), COMPARE_SCHEMA, "decisions"
@@ -641,19 +663,17 @@ class Miner:
                     if action == "strengthen" or (isinstance(reason, str) and reason.strip()):
                         decision = {
                             "action": action,
-                            "note": target,
+                            "note": full[target],
                             "reason": reason if isinstance(reason, str) else "",
                         }
                 results[ident].append(decision)
         result = {}
-        for ident, answers in results.items():
-            matches = [answer for answer in answers if answer["action"] != "add"]
-            if answers and not matches:
-                result[ident] = {"action": "add"}
-            elif len(matches) == 1:
-                result[ident] = matches[0]
-            else:
-                result[ident] = {"action": "undecided"}
+        for key, answers in results.items():
+            # One bad group leaves the lesson undecided. Else the strongest action wins.
+            order = ("undecided", *reversed(ACTIONS))
+            result[full[key]] = min(
+                answers or [{"action": "undecided"}], key=lambda a: order.index(a["action"])
+            )
         return result
 
     def run(self, sources, notes=(), prior=(), vectors=None):

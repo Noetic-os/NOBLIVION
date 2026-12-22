@@ -259,9 +259,7 @@ def test_check_fails_closed(answer):
 
 def test_unknown_compare_target():
     answer = {
-        "decisions": [
-            {"id": "lesson-1", "action": "update", "note": "unknown", "reason": "New state"}
-        ]
+        "decisions": [{"id": "L1", "action": "update", "note": "unknown", "reason": "New state"}]
     }
     assert Miner(Fake(answer)).compare([valid_lesson()], []) == {
         "lesson-1": {"action": "undecided"}
@@ -277,9 +275,45 @@ def test_nearest_scope_and_prior():
     prior = {**valid_lesson(), "id": "prior"}
     fake = Fake(add)
     Miner(fake).compare([valid_lesson()], notes, [prior])
-    ids = {note["id"] for note in fake.requests[0][0]["notes"]}
-    assert len(ids) == 17
-    assert "prior" in ids and "general" not in ids
+    sent = fake.requests[0][0]
+    assert len(sent["notes"]) == 17
+    assert sent["lessons"][0]["target_ids"] == [f"N{i}" for i in range(1, 18)]
+    assert "why" in sent["notes"][-1]
+
+
+def test_compare_sends_each_lesson_once():
+    lessons = [valid_lesson(), {**valid_lesson(), "id": "lesson-2"}]
+    notes = [{"note_id": "note-a", "scope": "project", "statement": RULE}]
+    answer = {
+        "decisions": [
+            {"id": "L1", "action": "strengthen", "note": "N1", "reason": ""},
+            {"id": "L2", "action": "strengthen", "note": "L1", "reason": ""},
+        ]
+    }
+    fake = Fake(answer)
+    result = Miner(fake).compare(lessons, notes)
+    sent = fake.requests[0][0]
+    assert [note["id"] for note in sent["notes"]] == ["N1"]
+    assert [lesson["target_ids"] for lesson in sent["lessons"]] == [["N1"], ["N1", "L1"]]
+    assert [result[key]["note"] for key in ("lesson-1", "lesson-2")] == ["note-a", "lesson-1"]
+
+
+def test_strongest_group_answer_wins():
+    notes = [
+        {"note_id": f"note-{i}", "scope": "project", "statement": RULE * 100} for i in range(16)
+    ]
+
+    def answer(action):
+        def reply(payload, schema):
+            note = payload["notes"][0]["id"]
+            return {"decisions": [{"id": "L1", "action": action, "note": note, "reason": "New"}]}
+
+        return reply
+
+    fake = Fake(answer("strengthen"), answer("update"), *[add] * 6)
+    result = Miner(fake).compare([valid_lesson()], notes)
+    assert len(fake.requests) >= 2
+    assert result["lesson-1"]["action"] == "update"
 
 
 def test_span_and_pack_bounds():
