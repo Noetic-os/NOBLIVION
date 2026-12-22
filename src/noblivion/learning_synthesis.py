@@ -650,7 +650,8 @@ def _run_stage(
                 )
         stage.pop("proposals", None)
         stage["next_unit"] = index + 1
-        ledger.checkpoint(job["id"], job["lease_token"], state)
+        # Rare errors over hundreds of calls must not exhaust a merge that advances.
+        ledger.checkpoint(job["id"], job["lease_token"], state, renew_attempts=True)
         index += 1
     for index in range(stage["next_support"], len(stage["staged"])):
         claim = store.inspect(stage["staged"][index])
@@ -719,7 +720,7 @@ def _run_stage(
         stage.get("answers", {}).pop(claim["claim_id"], None)
         stage["next_support"] = index + 1
         state.pop("format_repair", None)
-        ledger.checkpoint(job["id"], job["lease_token"], state)
+        ledger.checkpoint(job["id"], job["lease_token"], state, renew_attempts=True)
     for index in range(stage.get("next_equivalence", 0), len(stage["staged"])):
         candidate = store.inspect(stage["staged"][index])
         if candidate["status"] == "active":
@@ -805,5 +806,5 @@ def _run_stage(
         stage.get("answers", {}).pop(candidate["claim_id"], None)
         stage["next_equivalence"] = index + 1
         state.pop("format_repair", None)
-        ledger.checkpoint(job["id"], job["lease_token"], state)
+        ledger.checkpoint(job["id"], job["lease_token"], state, renew_attempts=True)
     _assert_snapshot(ledger, job, snapshot)

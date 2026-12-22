@@ -1107,7 +1107,15 @@ class LearningLedger:
                 (now + seconds, now, job_id),
             )
 
-    def checkpoint(self, job_id: str, lease_token: str, progress: dict[str, Any]) -> None:
+    def checkpoint(
+        self,
+        job_id: str,
+        lease_token: str,
+        progress: dict[str, Any],
+        *,
+        renew_attempts: bool = False,
+    ) -> None:
+        """Save progress. ``renew_attempts`` leaves only the current attempt counted."""
         if not isinstance(progress, dict):
             raise LearningError("invalid job progress")
         serialized = canonical_json(progress)
@@ -1117,8 +1125,9 @@ class LearningLedger:
         with db.write_tx(self.conn):
             self.validate_lease(job_id, lease_token)
             self.conn.execute(
-                "UPDATE learning_jobs SET progress=?,updated_at=? WHERE id=?",
-                (serialized, time.time(), job_id),
+                "UPDATE learning_jobs SET progress=?,updated_at=?,"
+                "attempts=CASE WHEN ? THEN min(attempts,1) ELSE attempts END WHERE id=?",
+                (serialized, time.time(), renew_attempts, job_id),
             )
 
     def defer(

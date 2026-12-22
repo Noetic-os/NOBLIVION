@@ -9,6 +9,7 @@ All notable changes to NOBLIVION. The format follows
 ## Unreleased
 
 - Consolidate jobs continue when a proposal, support check or equivalence check reaches the model output limit. Split proposal units, record saturated single notes and skip checks with overflow. Resume jobs with a saved output-limit hold without sending the held request again (NOBLIVION-294).
+- Each finished step of a consolidate job renews its attempts, so rare provider errors over a long merge do not exhaust the job. A step that fails `max_attempts` times in a row still exhausts it (NOBLIVION-294).
 
 ## 0.1.55 - 2026-12-22
 

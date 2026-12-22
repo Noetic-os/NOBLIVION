@@ -2193,3 +2193,48 @@ def test_refresh_remaps_unchanged_saturation_and_drops_changed_saturation(ledger
     _refresh_stage(store, stage, snapshot, items)
     assert stage["units"][0] == [1] and stage["next_unit"] == 1
     assert stage["saturated"] == [{"unit": 0, "reason": "synthesis proposal output limit"}]
+
+
+class FlakyProvider(SliceProvider):
+    """Time out ``failures`` times before each answer."""
+
+    def __init__(self, failures):
+        super().__init__(first_claims=2)
+        self.failures = failures
+        self.seen = {}
+
+    def complete(self, messages, **kwargs):
+        key = messages[-1]["content"]
+        self.seen[key] = self.seen.get(key, 0) + 1
+        if self.seen[key] <= self.failures:
+            raise ProviderError("timeout")
+        return super().complete(messages, **kwargs)
+
+
+def test_finished_merge_steps_renew_the_attempts(ledgers):
+    ledger, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = FlakyProvider(failures=1)
+    worker = slice_worker(ledger, provider)
+    for _ in range(12):
+        ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (ident,))
+        ledger.conn.commit()
+        result = worker.run_once()
+        if result["status"] == "done":
+            break
+    assert result["status"] == "done" and result["job_id"] == ident
+    assert len(provider.seen) > worker.settings.max_attempts
+
+
+def test_a_merge_step_that_always_fails_still_exhausts_the_job(ledgers):
+    ledger, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = FlakyProvider(failures=99)
+    worker = slice_worker(ledger, provider)
+    for _ in range(12):
+        ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE id=?", (ident,))
+        ledger.conn.commit()
+        worker.run_once()
+    row = ledger.conn.execute("SELECT status FROM learning_jobs WHERE id=?", (ident,)).fetchone()
+    assert row["status"] == "exhausted"
+    assert list(provider.seen.values()) == [worker.settings.max_attempts]

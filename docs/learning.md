@@ -903,6 +903,9 @@ clears the request hold and format retry in the checkpoint that records the
 skip or split. Pending consolidate jobs from 0.1.54 and 0.1.55 can resume
 without sending the held request again. A refresh keeps limit records from
 unchanged units and checks affected claims again (NOBLIVION-294).
+Each finished unit, support check and equivalence check renews the attempts of
+a consolidate job. So `max_attempts` limits the failures at one step, not the
+failures over the whole merge.
 So a claim that contradicts a note outside its unit can pass (NOBLIVION-284).
 Correction, supersession, exclusion, forgetting and root use-off synchronously
 withdraw transitive descendants before returning. Reads independently validate
