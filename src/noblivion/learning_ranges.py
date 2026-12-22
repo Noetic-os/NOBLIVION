@@ -192,9 +192,11 @@ def prune(
     - A pending extract job with no new capture for ``pending_days`` is cancelled.
       Job creation and the newest eligible source capture set this age. Worker
       retries, checkpoints and deferrals do not extend capture retention.
-    - A done, cancelled or exhausted extract job older than ``retention_days`` loses its source
-      links, its budget rows and its extraction pages. The job row goes too unless a
-      decision names it.
+    - A done, cancelled or exhausted job older than ``retention_days`` loses its source
+      links, its budget rows and its extraction pages. An extract job row goes too unless
+      a decision names it. The row of another kind stays: it is the receipt that stops a
+      second job for the same notes. A row that stays loses its progress, because
+      ``forget`` finds the text quoted there only through the source links (NOBLIVION-143).
     - An eligible source older than ``retention_days`` goes when no note, claim, draft or
       live job uses it. Conflict decisions also pin their cited sources: inspection
       revalidates those citations against the source text.
@@ -211,6 +213,7 @@ def prune(
             "pending_cancelled",
             "links",
             "jobs",
+            "progress_cleared",
             "extraction_pages",
             "budget_rows",
             "sources",
@@ -231,8 +234,8 @@ def prune(
         (now, late, late, late),
     ).rowcount
     dead = (
-        "SELECT id FROM learning_jobs WHERE kind='extract' "
-        "AND status IN ('done','cancelled','exhausted') AND updated_at<?"
+        "SELECT id FROM learning_jobs "
+        "WHERE status IN ('done','cancelled','exhausted') AND updated_at<?"
     )
     counts["links"] = (
         conn.execute(
@@ -250,10 +253,15 @@ def prune(
         (old, old),
     ).rowcount
     counts["jobs"] = conn.execute(
-        "DELETE FROM learning_jobs WHERE id IN (" + dead + ") "
+        "DELETE FROM learning_jobs WHERE kind='extract' AND id IN (" + dead + ") "
         "AND NOT EXISTS (SELECT 1 FROM learning_decisions d WHERE d.job_id=learning_jobs.id) "
         "AND NOT EXISTS (SELECT 1 FROM learning_budget b WHERE b.job_id=learning_jobs.id) "
         "AND NOT EXISTS (SELECT 1 FROM learning_claims c WHERE c.job_id=learning_jobs.id)",
+        (old,),
+    ).rowcount
+    # updated_at stays: it is the age of the finished work, not of this cleanup.
+    counts["progress_cleared"] = conn.execute(
+        "UPDATE learning_jobs SET progress='{}' WHERE progress<>'{}' AND id IN (" + dead + ")",
         (old,),
     ).rowcount
     unused = (

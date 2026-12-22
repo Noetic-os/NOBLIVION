@@ -747,12 +747,15 @@ budget rows and extraction pages of terminal jobs after `--retention-days` (14),
 eligible sources that no note, claim, draft, conflict or live job uses. An exhausted job within
 `--retention-days` keeps its sources and pages, so `noblivion learning retry` can still run it.
 Retry does not reset the age of the job: when its creation and its newest capture are older than
-`--pending-days`, the next prune cancels the retried job while it is still pending. Audit-linked job rows and
-batch receipts remain.
+`--pending-days`, the next prune cancels the retried job while it is still pending. Audit-linked job rows,
+consolidation and draft job rows, and batch receipts remain. A terminal job row that remains after
+`--retention-days` loses its saved progress (`progress_cleared` in the output). You can still retry an
+exhausted consolidation job after that, but it starts from the beginning. The counters in
+`noblivion learning status` that come from saved progress no longer include that job.
 Excluded and forgotten sources stay, because their hash blocks the same text. To run it hourly
 in the store worker, add
 `"prune": {"enabled": true, "pending_days": 14, "retention_days": 14}` to `learning.json`.
-A job pruned this way cannot be retried.
+An extraction job pruned this way cannot be retried.
 
 To measure the rows and bytes a release leaves for a number of simulated sessions, run
 `python tools/replay_learning_growth.py --events session-points`. It makes made-up transcripts

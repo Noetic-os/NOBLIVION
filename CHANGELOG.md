@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- `noblivion learning prune` and the hourly prune also drop the source links and budget rows of finished consolidation and draft jobs past retention, and clear the saved progress of finished job rows that stay. The output counts these rows as `progress_cleared` (NOBLIVION-143).
+
 ## 0.1.55 - 2026-12-22
 
 - Consolidate jobs keep finished units when notes change, check current revisions before saving claims, and defer new notes to a later slice or pass. Keep note IDs and revisions in slice progress and load note text when needed. Ask again when the store refuses a saved answer. Protect merges with answered calls from cancellation by newer copies (NOBLIVION-294).

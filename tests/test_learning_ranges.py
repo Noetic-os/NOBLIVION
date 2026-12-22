@@ -331,6 +331,121 @@ def test_prune_keeps_a_source_that_a_live_job_reads_and_a_source_that_backs_a_no
     assert kept == {"s1", "other"}
 
 
+def note_and_consolidate_job(ledger):
+    """An extract job with one learned note, then a consolidate job that links two sources."""
+    first = batch(1)
+    ledger.capture_batch(first)
+    leased = ledger.claim("worker")
+    record = first["records"][0]
+    ledger.finish(
+        leased["id"],
+        leased["lease_token"],
+        [
+            {
+                "action": "add",
+                "logical_key": "progress-style",
+                "category": "preference",
+                "title": "Progress format",
+                "statement": record["content"],
+                "observed_at": "2026-10-12",
+                "effective_at": None,
+                "scope": "general",
+                "evidence": [
+                    {
+                        "source_id": record["source_id"],
+                        "source_hash": record["source_hash"],
+                        "start": 0,
+                        "end": len(record["content"]),
+                        "quote": record["content"],
+                    }
+                ],
+            }
+        ],
+    )
+    ledger.capture_batch(batch(1, "unused"))
+    ledger.conn.execute("DELETE FROM learning_job_ranges WHERE session_id='unused'")
+    ledger.conn.execute("DELETE FROM learning_jobs WHERE session_id='unused'")
+    merge = ledger.enqueue_derivation(PROJECT, SCOPE)
+    ledger.conn.execute(
+        "INSERT INTO learning_job_sources VALUES (?,?,1)", (merge, "source-unused-1")
+    )
+    ledger.conn.execute('UPDATE learning_jobs SET progress=\'{"quoted":"text"}\'')
+    return leased["id"], merge
+
+
+def job_row(ledger, job_id):
+    return tuple(
+        ledger.conn.execute(
+            "SELECT status,progress,updated_at FROM learning_jobs WHERE id=?", (job_id,)
+        ).fetchone()
+    )
+
+
+@pytest.mark.parametrize("status", ["done", "cancelled", "exhausted"])
+def test_prune_releases_links_of_finished_consolidate_jobs(ledger, status):
+    _, merge = note_and_consolidate_job(ledger)
+    ledger.conn.execute("UPDATE learning_jobs SET status=? WHERE id=?", (status, merge))
+    age(ledger, 30)
+    updated = job_row(ledger, merge)[2]
+    counts = ledger.prune()
+    assert count(ledger, "learning_job_sources") == 0
+    # The range of the extract job and the two source rows of the consolidate job.
+    assert counts["links"] == 3
+    # The source that backs the note stays. The source that only the job named goes.
+    left = [row[0] for row in ledger.conn.execute("SELECT id FROM learning_sources")]
+    assert left == ["source-s1-1"]
+    assert counts["jobs"] == 0
+    assert job_row(ledger, merge) == (status, "{}", updated)
+    assert not any(ledger.prune().values())
+
+
+def test_prune_keeps_links_and_progress_of_live_and_recent_consolidate_jobs(ledger):
+    _, merge = note_and_consolidate_job(ledger)
+    age(ledger, 30)
+    before = job_row(ledger, merge)
+    assert before[0] == "pending"
+    ledger.prune()
+    assert job_row(ledger, merge) == before
+    assert count(ledger, "learning_job_sources") == count(ledger, "learning_sources") == 2
+    ledger.conn.execute(
+        "UPDATE learning_jobs SET status='exhausted',updated_at=? WHERE id=?",
+        (time.time() - DAY, merge),
+    )
+    ledger.prune()
+    assert job_row(ledger, merge)[:2] == ("exhausted", before[1])
+    assert count(ledger, "learning_job_sources") == 2
+
+
+def test_enqueue_of_the_same_notes_after_prune_returns_the_kept_job(ledger):
+    _, merge = note_and_consolidate_job(ledger)
+    ledger.conn.execute("UPDATE learning_jobs SET status='done' WHERE id=?", (merge,))
+    age(ledger, 30)
+    assert ledger.prune()["progress_cleared"] == 2
+    assert ledger.enqueue_derivation(PROJECT, SCOPE) == merge
+
+
+def test_an_exhausted_consolidate_job_past_retention_can_be_retried_from_the_start(ledger):
+    _, merge = note_and_consolidate_job(ledger)
+    ledger.conn.execute("UPDATE learning_jobs SET status='exhausted' WHERE id=?", (merge,))
+    age(ledger, 30)
+    ledger.prune()
+    ledger.retry(merge)
+    leased = ledger.claim("worker")
+    assert leased["id"] == merge and leased["progress"] == {}
+
+
+def test_prune_clears_the_progress_of_an_extract_job_that_a_decision_names(ledger):
+    extract, _ = note_and_consolidate_job(ledger)
+    ledger.prune()
+    assert job_row(ledger, extract)[1] != "{}"
+    age(ledger, 30)
+    updated = job_row(ledger, extract)[2]
+    counts = ledger.prune()
+    assert counts["progress_cleared"] == 1 and counts["jobs"] == 0
+    assert job_row(ledger, extract) == ("done", "{}", updated)
+    assert count(ledger, "learning_decisions") == 1
+
+
 def test_prune_dry_run_counts_and_changes_nothing(ledger):
     ledger.capture_batch(batch(1))
     age(ledger, 30)
