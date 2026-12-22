@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -566,10 +567,12 @@ def test_end_to_end_the_events_reach_a_live_store(tmp_path):
             "NOBLIVION_RECALL_CACHE_DIR": str(tmp_path / "cache"),
             "NOBLIVION_STORE_AUTOSTART": "0",
         }
-        _append(env, te.index_events([memory_id], TS))
-        assert te.guard_events("rows", ["feedback_tests_use_venv"], TS) == []
-        _append(env, te.guard_events("deny", ["feedback_tests_use_venv"], TS))
-        _append(env, te.guard_events("override", ["feedback_tests_use_venv"], TS))
+        # The store rejects events older than trust.TS_MAX_AGE, so no fixed date here.
+        ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        _append(env, te.index_events([memory_id], ts))
+        assert te.guard_events("rows", ["feedback_tests_use_venv"], ts) == []
+        _append(env, te.guard_events("deny", ["feedback_tests_use_venv"], ts))
+        _append(env, te.guard_events("override", ["feedback_tests_use_venv"], ts))
         status = fl.run_child(SID, "", env, refresh=_no_refresh, cwd="/work/proj/demo")
         assert status.startswith("ok events=3 inserted=3 duplicate=0 unknown=0 rejected=0")
         # A second worker over the same lines (a lost offset): duplicates only.
