@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+## 0.1.54 - 2026-12-22
+
 - The learning night alert no longer appears after a night with only successful merges or only cancelled jobs (NOBLIVION-294).
 
 - Extract jobs in large folders store a digest of every managed note revision and keep only the selected nearest notes in comparison progress. Refreshes reuse valid comparisons and select from the full current note set. Jobs with a saved list snapshot can resume (NOBLIVION-293).
