@@ -790,13 +790,20 @@ class Miner:
         distilled = 0
         dropped = []
         lesson_ids = set()
-        for batch in pack(pieces, 20000):
+        batches = list(pack(pieces, 20000))
+        while batches:
+            batch = batches.pop(0)
             allowed = {}
             for piece in batch:
                 allowed.setdefault(piece["episode"], {}).update(
                     {view["row"]: lookup[view["row"]] for view in piece["rows"]}
                 )
             answers = self.call("distil", DISTIL_PROMPT, batch, DISTIL_SCHEMA, "lessons")
+            if self.calls[-1]["outcome"] in ("length", "timeout") and len(batch) > 1:
+                # The answer is lost. Ask again for each half.
+                middle = len(batch) // 2
+                batches[:0] = [batch[:middle], batch[middle:]]
+                continue
             for raw in answers:
                 distilled += 1
                 episode = raw.get("episode") if isinstance(raw, dict) else None

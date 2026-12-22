@@ -292,6 +292,27 @@ def test_repair_rejects_bad_text(extra):
     assert Miner(fake).run([source(1, RULE)])["kept"] == []
 
 
+@pytest.mark.parametrize("reason", ["length", "timeout"])
+def test_lost_distil_answer_is_split(reason):
+    episodes = {"episodes": [pick()["episodes"][0], pick(3, 3)["episodes"][0]]}
+    lessons = {"lessons": [proposal()]}
+    fake = Fake(episodes, ProviderError(reason), lessons, {"lessons": []}, yes, add)
+    rows = [source(1, RULE), source(2, "Thanks."), source(3, "Use the green pen.")]
+    output = Miner(fake).run(rows)
+    assert [[piece["episode"] for piece in fake.requests[i][0]] for i in (1, 2, 3)] == [
+        [1, 2],
+        [1],
+        [2],
+    ]
+    assert len(output["kept"]) == 1
+
+
+def test_single_lost_distil_answer_is_not_repeated():
+    fake = Fake(pick(), ProviderError("length"))
+    assert Miner(fake).run([source(1, RULE)])["kept"] == []
+    assert len(fake.requests) == 2
+
+
 def test_missing_check_is_asked_once_more():
     assert len(Miner(Fake({"checks": []}, yes)).check([valid_lesson()])) == 1
 
