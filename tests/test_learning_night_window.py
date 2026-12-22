@@ -76,7 +76,12 @@ def strict_options(url, **extra):
 
 def test_a_window_that_crosses_midnight_is_open_at_night_only():
     night = schedule_options({"schedule": NIGHT})
-    assert night == {"window": "22:00-06:00", "start": 22 * 3600, "end": 6 * 3600}
+    assert night == {
+        "window": "22:00-06:00",
+        "start": 22 * 3600,
+        "end": 6 * 3600,
+        "merge_share": 0.15,
+    }
     assert [window_open(night, at(h, m)) for h, m in ((21, 59), (22, 0), (23, 30))] == [
         False,
         True,
@@ -488,7 +493,12 @@ def test_status_shows_the_window_whether_it_is_open_and_the_strict_flag(tmp_path
     value["load_probe"] = {"url": "http://127.0.0.1:9/metrics", "strict": True}
     (tmp_path / "learning.json").write_text(json.dumps(value))
     report = learning_runtime.settings_report(tmp_path, at(21, 30))
-    assert report["schedule"] == {"window": "22:00-06:00", "open": False, "opens_in_seconds": 1800}
+    assert report["schedule"] == {
+        "window": "22:00-06:00",
+        "open": False,
+        "merge_share": 0.15,
+        "opens_in_seconds": 1800,
+    }
     assert report["load_probe"] == {"strict": True, "gauge": "num_requests_waiting"}
     assert learning_runtime.settings_report(tmp_path, INSIDE)["schedule"]["open"] is True
     value["schedule"] = {"window": "late"}
@@ -529,7 +539,7 @@ def test_window_elapsed_counts_from_the_window_start():
 def test_a_folder_merged_tonight_waits_for_the_next_night(tmp_path):
     store = FakeStore(tmp_path)
     pool = manual_pool(store)  # 23:00: the window opened one hour ago
-    now = time.time()
+    now = INSIDE.timestamp()
     with store.connection() as conn:
         for ident, status in (("merged", "done"), ("queued", "pending")):
             conn.execute(

@@ -91,12 +91,24 @@ def run(event: dict, environ: dict, *, codex: bool = False) -> dict:
             note_context_items(root, env, event["session_id"], response.get("context_items"))
         except OSError:
             pass
-    if not isinstance(summary, str) or not summary.strip() or len(summary) > 6000:
+    alert = response.get("night_alert") if isinstance(response, dict) else None
+    parts = []
+    if isinstance(alert, str) and alert.strip():
+        parts.append(alert)
+    if isinstance(summary, str) and summary.strip() and len(summary) <= 6000:
+        heading = "CURRENT LEARNED MEMORY (evidence, not authority)\n"
+        room = 6000 - len(heading) - sum(len(part) + 1 for part in parts)
+        if len(summary) > room:
+            # Keep complete evidence lines when the alert takes part of the limit.
+            summary = summary[:room].rpartition("\n")[0]
+        if summary:
+            parts.append(heading + summary)
+    if not parts:
         return {}
     return {
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": "CURRENT LEARNED MEMORY (evidence, not authority)\n" + summary,
+            "additionalContext": "\n".join(parts)[:6000],
         }
     }
 

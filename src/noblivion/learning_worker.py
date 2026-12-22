@@ -31,6 +31,8 @@ from .learning import (
     LeaseLost,
     SemanticSnapshotChanged,
     StepAside,
+    semantic_snapshot,
+    snapshot_digest,
 )
 from .learning_context import dependent_decisions, isolate_notes, secret_in_text
 from .learning_extract import (
@@ -299,7 +301,7 @@ def _stage_started(stage: dict) -> bool:
     )
 
 
-def _stage_answered(stage: dict, decisions: list[dict], state: dict) -> bool:
+def _stage_answered(stage: dict, state: dict) -> bool:
     """True when a semantic stage holds an answer that still counts (NOBLIVION-257).
 
     The caller checks _stage_started first, so this covers a stage that is not
@@ -317,13 +319,55 @@ def _stage_answered(stage: dict, decisions: list[dict], state: dict) -> bool:
         return True
     results = stage.get("decisions") or ()
     return any(
-        decision["action"] == "add" and result["action"] != "add"
-        for decision, result in zip(decisions, results)  # noqa: B905 - 3.9 lane
+        result.get("semantic_review") or result["action"] == SEMANTIC_UNVALIDATED
+        for result in results
     )
 
 
 # Text-free reason class of a candidate that the worker does not store.
 SEMANTIC_UNVALIDATED = "semantic comparison not validated"
+
+
+def _trim_semantic_notes(stage: dict) -> None:
+    """NOBLIVION-293: retain selected notes in task order and kept answer revisions."""
+    if "nearest" in stage:
+        selected = {target for ids in stage["nearest"].values() for target in ids}
+    elif stage.get("selection_pending"):
+        selected = set()  # a legacy stage awaiting selection
+    else:
+        return
+    # A previously compared target may fall outside the new selection. Keep
+    # its revision for the next refresh without retaining its statement.
+    targets = {target for ids in stage.get("covered", {}).values() for target in ids}
+    targets.update(
+        d["semantic_review"]["target_id"] for d in stage["decisions"] if d.get("semantic_review")
+    )
+    revisions = dict(stage.get("covered_revisions", {}))
+    revisions.update({str(n["note_id"]): n.get("revision") for n in stage["notes"]})
+    kept = {target: revisions[target] for target in targets - selected if target in revisions}
+    if kept:
+        stage["covered_revisions"] = kept
+    else:
+        stage.pop("covered_revisions", None)
+    stage["notes"] = [n for n in stage["notes"] if str(n["note_id"]) in selected]
+
+
+def _compact_legacy_semantic(state: dict, contract: int) -> None:
+    """NOBLIVION-293: compact a 0.1.52 stage before any new checkpoint."""
+    stage = state.get("semantic")
+    if not isinstance(stage, dict) or not isinstance(stage.get("snapshot"), list):
+        return
+    stage["snapshot"] = snapshot_digest(stage["snapshot"])
+    if "nearest" not in stage and not _stage_started(stage):
+        if not _stage_answered(stage, state):
+            # No answers bind this stage. Select from current notes when needed.
+            state.pop("semantic")
+            return
+        if contract >= NEAREST_CONTRACT or stage.get("nearest_upgrade"):
+            # A refresh in 0.1.52 could checkpoint before selecting. Keep its
+            # answers and their revisions, then select from the current notes.
+            stage["selection_pending"] = True
+    _trim_semantic_notes(stage)
 
 
 def _lesson(decision: dict) -> tuple:
@@ -1303,6 +1347,7 @@ class LearningWorker:
                 existing_notes=existing,
                 context_exclusions=exclusions,
             )
+            _compact_legacy_semantic(state, contract)
             self.ledger.checkpoint(ident, lease, state)
             pages = ExtractionPages(self.ledger, job, state, fingerprint)
             decisions = self._extract(job, sources, windows, existing, state, pages)
@@ -1389,7 +1434,9 @@ class LearningWorker:
                 ).fetchone()
                 state = json.loads(row[0])
             stage = state.get("semantic")
-            if not isinstance(stage, dict) or stage.get("snapshot") == self._semantic_snapshot(job):
+            if not isinstance(stage, dict) or snapshot_digest(stage.get("snapshot")) == (
+                self._semantic_snapshot(job)
+            ):
                 state.pop("semantic", None)
             state.pop("derivation", None)
             state.pop("format_repair", None)
@@ -1400,8 +1447,9 @@ class LearningWorker:
             # NOBLIVION-260: another client queues at the model server, or the
             # rolling-hour share cap is reached. Wait a bounded time with no
             # lease held; defer gives the attempt back.
-            self.ledger.defer(ident, lease, retry_delay=exc.retry_after, error="StepAside")
-            return {"status": "deferred", "job_id": ident, "error": "StepAside"}
+            error = "Merge quota used" if exc.reason == "merge quota" else "StepAside"
+            self.ledger.defer(ident, lease, retry_delay=exc.retry_after, error=error)
+            return {"status": "deferred", "job_id": ident, "error": error}
         except ConcurrencyExceeded:
             # Other reserved calls hold every slot, for example the calls of a
             # process that stopped mid-call, until their leases expire. Retry
@@ -2081,13 +2129,17 @@ class LearningWorker:
                 "next_task": 0,
                 "decisions": [dict(d) for d in decisions],
             }
-            state["semantic"] = stage
-            self.ledger.checkpoint(job["id"], job["lease_token"], state)
         max_chars = min(self.settings.max_existing_chars, 16000)
         while True:
-            if stage["snapshot"] != self._semantic_snapshot(job):
+            if stage.get("selection_pending") or stage["snapshot"] != self._semantic_snapshot(job):
                 stage = self._refresh_semantic(job, decisions, context, state, stage, max_chars)
-            self._bound_stage(job, decisions, stage, state, max_chars)
+            else:
+                self._bound_stage(job, decisions, stage, state, max_chars)
+            # NOBLIVION-293: publish only after selection. A deferral during
+            # selection leaves the previous bounded stage (if any) intact.
+            _trim_semantic_notes(stage)
+            state["semantic"] = stage
+            self.ledger.checkpoint(job["id"], job["lease_token"], state)
             if job.get("contract", LEGACY_EXTRACTION_CONTRACT) >= 2:
                 self._semantic_batched(job, decisions, stage, state, max_chars)
             else:
@@ -2097,30 +2149,29 @@ class LearningWorker:
                 break
         stage["complete"] = True
         self.ledger.checkpoint(job["id"], job["lease_token"], state)
-        # Each add carries the snapshot to the commit, but the stored stage
-        # keeps it once: one copy per add made the progress of a job with many
-        # adds and notes exceed its size limit (NOBLIVION-243).
+        # Each add carries the digest to the commit; the stage keeps it once
+        # (NOBLIVION-243, NOBLIVION-293).
         return [
             {**c, "semantic_snapshot": stage["snapshot"]} if c["action"] == "add" else c
             for c in stage["decisions"]
             if c["action"] != SEMANTIC_UNVALIDATED
         ]
 
-    def _semantic_snapshot(self, job: dict) -> list:
-        """The sorted [note_id, revision] pairs of the current semantic note set."""
+    def _semantic_snapshot(self, job: dict) -> str:
+        """The digest of the complete current semantic note set (NOBLIVION-293)."""
         managed = self.ledger.semantic_notes(
             job["project"], job["root"], session_id=job.get("session_id", "")
         )
-        return sorted([[n["note_id"], n["revision"]] for n in managed])
+        return semantic_snapshot(managed)
 
     def _semantic_notes(
         self, job: dict, decisions: list[dict], context: list[dict], state: dict
-    ) -> tuple[list[dict], list]:
+    ) -> tuple[list[dict], str]:
         """Return the bounded comparison notes and the snapshot of all managed notes."""
         managed = self.ledger.semantic_notes(
             job["project"], job["root"], session_id=job.get("session_id", "")
         )
-        snapshot = sorted([[n["note_id"], n["revision"]] for n in managed])
+        snapshot = semantic_snapshot(managed)
         notes = [
             {
                 key: n[key]
@@ -2153,8 +2204,8 @@ class LearningWorker:
         A comparison stays valid while its target note has the same revision. A
         comparison with another candidate always stays valid. A candidate that a
         removed or revised note blocked gets a fresh comparison with all notes,
-        because its later tasks were skipped. The new stage covers every current
-        note: its tasks are all targets minus the kept comparisons.
+        because its later tasks were skipped. The new selection uses the full
+        current note set and skips the kept comparisons (NOBLIVION-293).
         """
         if stage["next_task"] or stage.get("fallback_done"):
             tasks = semantic_targets(
@@ -2184,7 +2235,8 @@ class LearningWorker:
             done.setdefault(task["candidate_index"], set()).update(
                 target["target_id"] for target in task["targets"]
             )
-        before = {str(n["note_id"]): n.get("revision") for n in stage["notes"]}
+        before = dict(stage.get("covered_revisions", {}))
+        before.update({str(n["note_id"]): n.get("revision") for n in stage["notes"]})
         notes, snapshot = self._semantic_notes(job, decisions, context, state)
         after = {str(n["note_id"]): n.get("revision") for n in notes}
 
@@ -2193,7 +2245,7 @@ class LearningWorker:
                 return target_id.startswith("candidate:")
             return target_id in after and after[target_id] == before[target_id]
 
-        results = stage["decisions"]
+        results = [dict(d) for d in stage["decisions"]]
         covered, reused = {}, 0
         for index, decision in enumerate(decisions):
             if decision["action"] != "add":
@@ -2220,16 +2272,19 @@ class LearningWorker:
             # again for the new note set; its answers never bring back the
             # full comparison (NOBLIVION-257).
             fresh["nearest_upgrade"] = stage["nearest_upgrade"]
-        state["semantic"] = fresh
+        # The previous stage remains durable if selection defers or fails.
+        # A format retry of an old task must not bind the new selection.
+        selection_state = dict(state)
+        selection_state.pop("format_repair", None)
+        self._bound_stage(job, decisions, fresh, selection_state, max_chars)
         state["semantic_restarts"] = state.get("semantic_restarts", 0) + 1
         state["semantic_reused"] = state.get("semantic_reused", 0) + reused
         # Task numbers start again, so a format retry of an old task is void.
         state.pop("format_repair", None)
-        self.ledger.checkpoint(job["id"], job["lease_token"], state)
         return fresh
 
     def _bound_stage(self, job, decisions, stage, state, max_chars) -> None:
-        """Store the nearest-target selection of a stage that needs one (NOBLIVION-243).
+        """Build the nearest-target selection of a stage that needs one (NOBLIVION-243).
 
         Contract 3 selects the nearest targets of each add candidate once per
         stage, before the first comparison.
@@ -2254,7 +2309,6 @@ class LearningWorker:
             vectors, mode = self._semantic_vectors(job, decisions, stage["notes"])
             stage["nearest"] = nearest_targets(decisions, stage["notes"], vectors)
             stage["selection"] = mode
-            self.ledger.checkpoint(job["id"], job["lease_token"], state)
             return
         if _stage_started(stage):
             # Reachable: contract 2 batch packing is not monotone, so no selection
@@ -2263,7 +2317,7 @@ class LearningWorker:
             if stage.get("nearest_upgrade"):
                 raise ValidationError("invalid durable semantic selection")
             return
-        upgrade = bool(stage.get("nearest_upgrade")) or not _stage_answered(stage, decisions, state)
+        upgrade = bool(stage.get("nearest_upgrade")) or not _stage_answered(stage, state)
         full = semantic_targets(
             decisions,
             stage["notes"],
@@ -2302,7 +2356,6 @@ class LearningWorker:
                     stage["nearest_upgrade"] = [notes_limit, candidates_limit]
                 if over:
                     stage["bound_fallback"] = [notes_limit, candidates_limit]
-                self.ledger.checkpoint(job["id"], job["lease_token"], state)
                 return
         # Even the smaller selection exceeds the bound: the round fails visibly.
 

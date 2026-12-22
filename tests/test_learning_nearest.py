@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 from noblivion import db, embedding, learning_worker
-from noblivion.learning import BudgetLimits, LearningLedger
+from noblivion.learning import BudgetLimits, LearningLedger, semantic_snapshot
 from noblivion.learning_extract import SEMANTIC_PROMPT, semantic_targets
 from noblivion.learning_nearest import (
     NEAREST_CANDIDATES,
@@ -136,6 +136,7 @@ class Provider:
     def __init__(self, candidates):
         self.candidates = candidates
         self.targets = []  # one set of compared target statements per call
+        self.pairs = []
         self.extractions = 0
 
     def estimate_cost(self, tokens):
@@ -145,6 +146,14 @@ class Provider:
         system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
         if system.startswith(SEMANTIC_BATCH_PROMPT):
             self.targets.append({t["statement"] for t in payload["targets"]})
+            statements = {t["target_id"]: t["statement"] for t in payload["targets"]}
+            self.pairs.append(
+                {
+                    (item["candidate"], statements[target])
+                    for item in payload["candidates"]
+                    for target in item["compare"]
+                }
+            )
             results = [
                 {
                     "item_id": item["item_id"],
@@ -263,7 +272,7 @@ def test_the_stored_stage_keeps_the_snapshot_once(ledger):
     provider = Provider(new_job(ledger))
     assert worker(ledger, provider, Service()).run_once()["status"] == "done"
     stage = job_row(ledger)[4]["semantic"]
-    assert len(stage["snapshot"]) == 20
+    assert isinstance(stage["snapshot"], str) and len(stage["snapshot"]) == 64
     assert all("semantic_snapshot" not in d for d in stage["decisions"])
     # The commit still got the snapshot of each add.
     details = [
@@ -273,6 +282,203 @@ def test_the_stored_stage_keeps_the_snapshot_once(ledger):
         )
     ]
     assert len(details) == 3 and all(d["semantic_snapshot"] == stage["snapshot"] for d in details)
+
+
+def insert_notes(ledger, count):
+    """NOBLIVION-293: large folders without thousands of capture transactions."""
+    ledger.conn.executemany(
+        "INSERT INTO learning_notes (note_id,project,root,logical_key,path,revision,status,"
+        "scope,category,title,statement,observed_at,file_hash,created_at,updated_at) "
+        "VALUES (?,'demo','scope',?,?,1,'active','project','preference','Build rule',"
+        "?,'2026-01-02',?,0,0)",
+        [
+            (
+                f"note-{n:05d}",
+                f"rule-{n}",
+                f"learned-note-{n:05d}.md",
+                f"Module {n} uses a separate build directory. "
+                "Keep generated artifacts outside the source tree. "
+                "Run the local verification procedure after changing a module. "
+                "Review the diagnostic output and record the result in the module documentation.",
+                "0" * 64,
+            )
+            for n in range(count)
+        ],
+    )
+
+
+def test_large_folder_semantic_progress_and_add_detail_are_bounded(tmp_path, monkeypatch):
+    """NOBLIVION-293: every checkpoint and each add detail have a size bound."""
+
+    def detail_sizes(count):
+        conn = db.open_db(tmp_path / f"notes-{count}.db", create=True)
+        try:
+            ledger = LearningLedger(conn)
+            insert_notes(ledger, count)
+            expected = semantic_snapshot(ledger.semantic_notes("demo", "scope"))
+            provider = Provider(new_job(ledger))
+            sizes = []
+            checkpoint = ledger.checkpoint
+
+            def watched(ident, lease, progress):
+                sizes.append(len(json.dumps(progress).encode()))
+                return checkpoint(ident, lease, progress)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ledger, "checkpoint", watched)
+                assert worker(ledger, provider).run_once()["status"] == "done"
+            assert provider.targets
+            assert max(sizes) < 128 * 1024
+            stage = job_row(ledger)[4]["semantic"]
+            assert stage["snapshot"] == expected and len(expected) == 64
+            selected = set().union(*stage["nearest"].values())
+            assert {n["note_id"] for n in stage["notes"]} == {
+                t for t in selected if not t.startswith("candidate:")
+            }
+            return [
+                row[0]
+                for row in conn.execute("SELECT length(detail) FROM learning_decisions ORDER BY id")
+            ]
+        finally:
+            conn.close()
+
+    small = detail_sizes(101)
+    large = detail_sizes(5201)
+    assert len(small) == 3 and max(small) < 2048
+    assert small == large
+
+
+def test_large_folder_embedding_deferral_keeps_progress_bounded(ledger, monkeypatch):
+    """NOBLIVION-293: selection cannot checkpoint the full note set on deferral."""
+    insert_notes(ledger, 5201)
+    provider = Provider(new_job(ledger))
+    sizes = []
+    checkpoint = ledger.checkpoint
+
+    def watched(ident, lease, progress):
+        sizes.append(len(json.dumps(progress).encode()))
+        return checkpoint(ident, lease, progress)
+
+    monkeypatch.setattr(ledger, "checkpoint", watched)
+    result = worker(ledger, provider, Service(state=embedding.STATE_LOADING)).run_once()
+    assert result.get("error") == "SemanticEmbeddingUnavailable"
+    assert max(sizes) < 128 * 1024 and not provider.targets
+    assert job_row(ledger)[2] == 0
+
+
+@pytest.mark.parametrize("change", ["add", "revise"])
+def test_refresh_selects_from_every_current_note(ledger, change):
+    """NOBLIVION-293: a note outside the stored selection can become a target."""
+    insert_notes(ledger, 101)
+    lines = ["Prefer tabs in Go files."]
+    provider = Provider(new_job(ledger, lines))
+    ident = job_row(ledger)[0]
+    complete = provider.complete
+    revised = "Prefer tabs in Go files when indenting code."
+    changed = []
+
+    def changing(messages, **kwargs):
+        response = complete(messages, **kwargs)
+        if provider.targets and not changed:
+            stage = job_row(ledger)[4]["semantic"]
+            if change == "add":
+                record = capture(ledger, "late", revised)
+                job = ledger.claim("seed")
+                item = candidate(record, key="late")
+                item["evidence"] = refs(record)
+                target = ledger.finish(job["id"], job["lease_token"], [item])[0]["note_id"]
+            else:
+                target = next(
+                    n["note_id"]
+                    for n in ledger.current_notes("demo", "scope")
+                    if n["note_id"] not in stage["nearest"]["0"]
+                )
+                ledger.conn.execute(
+                    "UPDATE learning_notes SET statement=?,revision=revision+1 WHERE note_id=?",
+                    (revised, target),
+                )
+            changed.append(target)
+        return response
+
+    provider.complete = changing
+    assert worker(ledger, provider).run_once()["status"] == "done"
+    assert revised not in provider.targets[0]
+    assert any(revised in targets for targets in provider.targets[1:])
+    stage = job_row(ledger, ident)[4]["semantic"]
+    assert changed[0] in stage["nearest"]["0"] and stage["covered"]
+
+
+def test_finish_accepts_a_legacy_snapshot(ledger, monkeypatch):
+    """NOBLIVION-293: accept old list snapshots and store the digest in decisions."""
+    seed_notes(ledger, 20)
+    snapshot = sorted(
+        [[n["note_id"], n["revision"]] for n in ledger.semantic_notes("demo", "scope")]
+    )
+    provider = Provider(new_job(ledger))
+    finish = ledger.finish
+
+    def legacy_finish(ident, lease, decisions, **kwargs):
+        return finish(
+            ident,
+            lease,
+            [{**d, "semantic_snapshot": snapshot} for d in decisions],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(ledger, "finish", legacy_finish)
+    assert worker(ledger, provider).run_once()["status"] == "done"
+    digest = job_row(ledger)[4]["semantic"]["snapshot"]
+    assert all(
+        json.loads(row[0])["decision"]["semantic_snapshot"] == digest
+        for row in ledger.conn.execute(
+            "SELECT detail FROM learning_decisions WHERE job_id=?", (job_row(ledger)[0],)
+        )
+    )
+
+
+def test_refresh_embedding_deferral_keeps_answered_comparisons(ledger):
+    """NOBLIVION-293: keep comparisons while selection of new targets waits."""
+    insert_notes(ledger, 101)
+    provider = Provider(new_job(ledger, ["Prefer tabs in Go files."]))
+    ident = job_row(ledger)[0]
+    complete = provider.complete
+    service = Service(state=embedding.STATE_FAILED)
+    revised = [
+        "Prefer tabs in Go files when indenting code.",
+        "Prefer tabs in Go files for new modules.",
+    ]
+
+    def changing(messages, **kwargs):
+        response = complete(messages, **kwargs)
+        calls = len(provider.targets)
+        if 1 <= calls <= 2 and service.state == embedding.STATE_FAILED:
+            stage = job_row(ledger, ident)[4]["semantic"]
+            target = next(
+                n["note_id"]
+                for n in ledger.current_notes("demo", "scope")
+                if n["note_id"] not in stage["nearest"]["0"]
+                and n["note_id"] not in stage.get("covered", {}).get("0", [])
+                and n["revision"] == 1
+            )
+            ledger.conn.execute(
+                "UPDATE learning_notes SET statement=?,revision=revision+1 WHERE note_id=?",
+                (revised[calls - 1], target),
+            )
+            if calls == 2:
+                service.state = embedding.STATE_LOADING
+        return response
+
+    provider.complete = changing
+    assert worker(ledger, provider, service).run_once()["error"] == "SemanticEmbeddingUnavailable"
+    before = job_row(ledger, ident)[4]["semantic"]
+    assert before["next_task"] > 0 and len(provider.targets) == 2
+    assert before["covered"]["0"] and before["decisions"][0]["action"] == "add"
+    assert len(json.dumps(before)) < 128 * 1024
+    wake(ledger)
+    assert worker(ledger, provider).run_once()["status"] == "done"
+    after = job_row(ledger, ident)[4]["semantic"]
+    assert set(before["covered"]["0"]) <= set(after["covered"]["0"])
+    assert provider.targets[1:] == [{text} for text in revised]
 
 
 def test_stored_note_vectors_are_read_not_embedded_again(ledger):
@@ -316,7 +522,7 @@ def test_a_loading_embedding_model_defers_the_job_and_keeps_the_attempt(ledger):
     }
     ident, status, attempts, _, progress = job_row(ledger)
     assert status == "pending" and attempts == 0
-    assert progress["embedding_deferrals"] == 1 and "nearest" not in progress["semantic"]
+    assert progress["embedding_deferrals"] == 1 and "semantic" not in progress
     assert provider.targets == []
     service.state = embedding.STATE_READY
     ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0")
@@ -640,7 +846,8 @@ class OtherService(Service):
         return unit(*(1 + b for b in digest[:8]))
 
 
-def test_a_resume_keeps_the_stored_selection(ledger):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_resume_keeps_the_stored_selection(ledger, legacy):
     """The selection is made once; a resume with other vectors builds the same tasks."""
     seed_notes(ledger, 40)
     lines = [f"Lesson {word} holds for every build." for word in "abcdefghij"]
@@ -651,12 +858,29 @@ def test_a_resume_keeps_the_stored_selection(ledger):
     stage = job_row(ledger)[4]["semantic"]
     stored, done = stage["nearest"], stage["next_batch"]
     assert done == 1 and len(provider.targets) == 1
+    if legacy:
+        ident, _, _, _, progress = job_row(ledger)
+        notes = ledger.semantic_notes("demo", "scope")
+        progress["semantic"]["snapshot"] = sorted([[n["note_id"], n["revision"]] for n in notes])
+        progress["semantic"]["notes"] = [
+            {k: n[k] for k in ("note_id", "revision", "statement", "scope")} for n in notes
+        ]
+        ledger.conn.execute(
+            "UPDATE learning_jobs SET progress=? WHERE id=?", (json.dumps(progress), ident)
+        )
     other = OtherService()
     ledger.conn.execute("UPDATE learning_budget SET created_at=created_at-86401")
     ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0")
     assert worker(ledger, provider, other).run_once()["status"] == "done"
     after = job_row(ledger)[4]["semantic"]
     assert after["nearest"] == stored and other.calls == 0
+    assert isinstance(after["snapshot"], str) and len(after["snapshot"]) == 64
+    assert {n["note_id"] for n in after["notes"]} == {
+        t for ids in stored.values() for t in ids if not t.startswith("candidate:")
+    }
+    assert provider.extractions == 1
+    assert len(provider.targets) == after["next_batch"]
+    assert sum(map(len, provider.pairs)) == len(set().union(*provider.pairs))
     # Every compared note of the resumed batches is in the stored selection.
     statements = {str(n["note_id"]): n["statement"] for n in stage["notes"]}
     allowed = {statements[t] for ids in stored.values() for t in ids if t in statements}

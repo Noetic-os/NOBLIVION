@@ -39,8 +39,12 @@ SOURCES_CHANGED = "job sources missing or changed"
 # The leased job reads the current notes, so it does the copy's work. To undo:
 # UPDATE learning_jobs SET status='pending',last_error='' WHERE last_error=<this>.
 FOLD_REASON = "folded into the leased consolidate job (NOBLIVION-269)"
-# A consolidate job that has done no work: no derivation stage and no attempt.
-_UNSTARTED = "attempts=0 AND json_extract(progress,'$.derivation') IS NULL"
+# A consolidate job that has done no work (NOBLIVION-294): no derivation,
+# completed slice cursor or attempt.
+_UNSTARTED = (
+    "attempts=0 AND json_extract(progress,'$.derivation') IS NULL "
+    "AND json_extract(progress,'$.slice_after') IS NULL"
+)
 # Output token counts per job in provider_metrics (NOBLIVION-261). output_calls
 # and reasoning_calls count the calls that reported each count.
 OUTPUT_METRICS = (
@@ -52,6 +56,16 @@ OUTPUT_METRICS = (
 )
 MAX_CONTENT = 65536
 MAX_STATEMENT = 12000
+
+
+def snapshot_digest(snapshot):
+    """NOBLIVION-293: accept the list snapshot of an older job as well as a digest."""
+    return text_hash(canonical_json(snapshot)) if isinstance(snapshot, list) else snapshot
+
+
+def semantic_snapshot(notes) -> str:
+    """NOBLIVION-293: digest every managed note ID and revision, in sorted order."""
+    return snapshot_digest(sorted([[n["note_id"], n["revision"]] for n in notes]))
 
 
 class LeaseLost(LearningError):
@@ -75,8 +89,8 @@ class StepAside(BudgetExceeded):
 
     ``reason`` is "queue" (another client waits or runs at the shared model
     server), "share" (the rolling-hour GPU-share cap) or "window" (outside the
-    night window, NOBLIVION-266). The job goes back to pending with
-    its attempt returned and retries after ``retry_after`` seconds.
+    night window, NOBLIVION-266), or "merge quota" (NOBLIVION-294). The job goes
+    back to pending with its attempt returned and retries after ``retry_after`` seconds.
     """
 
     def __init__(self, reason: str, retry_after: float):
@@ -571,6 +585,8 @@ class LearningLedger:
         *,
         batch: bool = False,
         window_start: float | None = None,
+        merge_quota: float = 0,
+        scopes=None,
     ) -> dict[str, Any] | None:
         """Lease the oldest due job. ``batch`` (NOBLIVION-267) first plans one batch
         item per session with unstarted work and skips the per-capture jobs that
@@ -578,7 +594,8 @@ class LearningLedger:
 
         NOBLIVION-269: a consolidate job waits while another one on its folder is
         leased, and, with ``window_start``, while one on its folder finished at or
-        after that time. Leasing one cancels the copies that have not started."""
+        after that time. Leasing one cancels the copies that have not started.
+        NOBLIVION-294: reserve part of the window for merges, rotating folders."""
         validate_text(worker_id, "worker_id")
         if lease_seconds <= 0 or max_attempts < 1:
             raise LearningError("invalid lease limits")
@@ -601,13 +618,27 @@ class LearningLedger:
                 learning_batch.drop_read_items(self.conn, now)
                 learning_batch.plan(self.conn, now)
                 waiting = learning_batch.superseded_ids(self.conn)
+            order = "created_at,id"
+            if window_start is not None and merge_quota > 0:
+                merge_first = self.merge_time(window_start, now) < merge_quota and not (
+                    self.conn.execute(
+                        "SELECT 1 FROM learning_jobs WHERE kind='consolidate' AND status='leased'"
+                    ).fetchone()
+                )
+                order = (
+                    ("kind!='consolidate'" if merge_first else "kind='consolidate'")
+                    + ",CASE WHEN kind='consolidate' THEN updated_at ELSE created_at END"
+                    ",created_at,id"
+                )
             rows = self.conn.execute(
                 "SELECT * FROM learning_jobs WHERE status='pending' AND next_attempt<=? "
-                "AND attempts<? ORDER BY created_at,id",
+                "AND attempts<? ORDER BY " + order,
                 (now, max_attempts),
             ).fetchall()
             for row in rows:
                 if row["id"] in waiting:
+                    continue
+                if scopes is not None and (row["project"], row["root"]) not in scopes:
                     continue
                 controls = self.job_controls(row)
                 if not controls["contribute"] or controls["paused"]:
@@ -634,6 +665,7 @@ class LearningLedger:
                     row["kind"] == "consolidate"
                     and not row["attempts"]
                     and "derivation" not in progress
+                    and "slice_after" not in progress
                 ):
                     self.conn.execute(
                         "UPDATE learning_jobs SET status='cancelled',last_error=?,updated_at=? "
@@ -653,6 +685,49 @@ class LearningLedger:
                 )
                 return result
         return None
+
+    def merge_time(self, window_start: float, now: float) -> float:
+        """Model seconds used by merges since the window opened (NOBLIVION-294)."""
+        return self.conn.execute(
+            "SELECT coalesce(sum(max(0,min(b.seconds,CASE WHEN b.status='reserved' "
+            "THEN ? ELSE b.updated_at END-b.created_at))),0) FROM learning_budget b "
+            "JOIN learning_jobs j ON j.id=b.job_id WHERE j.kind='consolidate' "
+            "AND b.created_at>=?",
+            (now, window_start),
+        ).fetchone()[0]
+
+    def merge_should_yield(
+        self, job_id, lease_token, window_start, quota, max_attempts, batch, scopes
+    ):
+        """Check at the next reservation boundary (NOBLIVION-294)."""
+        now = time.time()
+        row = self.validate_lease(job_id, lease_token)
+        if row["kind"] != "consolidate" or self.merge_time(window_start, now) < quota:
+            return False
+        held = set()
+        if batch:
+            with db.write_tx(self.conn):
+                learning_batch.drop_read_items(self.conn, now)
+                learning_batch.plan(self.conn, now)
+                held = learning_batch.superseded_ids(self.conn)
+        for other in self.conn.execute(
+            "SELECT id,project,root,session_id,kind FROM learning_jobs "
+            "WHERE kind!='consolidate' AND attempts<? "
+            "AND ((status='pending' AND next_attempt<=?) OR (status='leased' AND lease_until<=?))",
+            (max_attempts, now, now),
+        ):
+            if other["id"] in held or (
+                scopes is not None and (other["project"], other["root"]) not in scopes
+            ):
+                continue
+            controls = self.job_controls(other)
+            if (
+                controls["contribute"]
+                and not controls["paused"]
+                and (other["kind"] != "extract" or self._job_sources(other["id"]))
+            ):
+                return True
+        return False
 
     def _folder_busy(self, row, window_start: float | None) -> bool:
         """True while another consolidate job on the folder is leased, or waits for
@@ -922,6 +997,7 @@ class LearningLedger:
         limits: BudgetLimits | None = None,
         call_seconds: float = 0.0,
         batch: bool = False,
+        window_start: float | None = None,
     ) -> bool:
         """True while learning work keeps an idle store up (NOBLIVION-248).
 
@@ -934,6 +1010,8 @@ class LearningLedger:
         quiet store stays up to finish its backlog.
         With ``batch`` (NOBLIVION-267), a capture job that waits for a pending or
         leased item of its session does not count: no worker takes it.
+        NOBLIVION-294: a merge blocked by its folder's finished run does not
+        count in the current window. Quota changes order, not eligibility.
         """
         now = time.time()
         owners = sorted(owners)
@@ -960,18 +1038,24 @@ class LearningLedger:
             or used["cost"] > limits.max_cost  # a local model call costs 0
         ):
             return False
-        # The held jobs are left out before the limit: they sort before every item.
+        # Held capture jobs cannot run until their batch item is done.
         held = " AND id NOT IN (" + learning_batch.HELD + ")" if batch else ""
         for row in self.conn.execute(
-            "SELECT project,root,session_id,kind FROM learning_jobs WHERE status='pending' "
-            "AND (next_attempt<=? OR last_error='StepAside') AND attempts<?" + held + " "
-            "ORDER BY created_at,id LIMIT 64",
+            "SELECT id,project,root,session_id,kind,created_at FROM learning_jobs "
+            "WHERE status='pending' AND (next_attempt<=? OR last_error='StepAside') AND attempts<?"
+            + held
+            + " "
+            "ORDER BY created_at,id",
             (now, max_attempts),
-        ).fetchall():
+        ):
             if (row["project"], row["root"]) not in scopes:
                 continue
             controls = self.job_controls(row)
-            if controls["contribute"] and not controls["paused"]:
+            if (
+                controls["contribute"]
+                and not controls["paused"]
+                and (row["kind"] != "consolidate" or not self._folder_busy(row, window_start))
+            ):
                 return True
         return False
 
@@ -1630,16 +1714,12 @@ class LearningLedger:
             if "semantic" in progress and snapshot is None:
                 raise SemanticSnapshotChanged("automatic addition lacks semantic snapshot")
             if snapshot is not None:
-                current = sorted(
-                    [
-                        [note["note_id"], note["revision"]]
-                        for note in self.semantic_notes(
-                            job["project"], job["root"], session_id=job["session_id"]
-                        )
-                    ]
+                current = semantic_snapshot(
+                    self.semantic_notes(job["project"], job["root"], session_id=job["session_id"])
                 )
-                if snapshot != current:
+                if snapshot_digest(snapshot) != current:
                     raise SemanticSnapshotChanged("managed memory snapshot changed")
+                decision = {**decision, "semantic_snapshot": current}
         validate_safe_text(canonical_json(decision))
         if action in {"reject", "conflict"}:
             return dict(decision)

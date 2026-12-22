@@ -514,6 +514,15 @@ loopback provider; unknown or external provider prices never permit a request.
 The request part of the worker settings and the model are frozen for each
 durable job. Budget limits and scheduling settings apply to started jobs too (see
 [Configuration changes during a job](learning.md#configuration-changes-during-a-job)).
+Set `schedule.window` to a daily window in local time, such as
+`"22:00-06:00"`. The optional `schedule.merge_share` is a number from 0 to 1
+(default 0.15). It reserves that share of the window's model time across the
+worker loops for consolidate jobs. Set it to 0 to use job creation order.
+With no schedule, learning has no night reservation. When a scheduled window
+closes, enabled learning writes a morning report. The store keeps the newest
+60 report dates in the data directory's `reports` folder. See
+[Morning learning report](learning.md#morning-learning-report).
+
 See [Background learning](learning.md#evidence-linked-consolidation) for the full
 context API, hard bounds, extraction coverage and inert-draft policy.
 

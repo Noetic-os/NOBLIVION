@@ -15,7 +15,7 @@ from dataclasses import replace
 import pytest
 
 from noblivion import db, learning_worker
-from noblivion.learning import BudgetLimits, LearningLedger
+from noblivion.learning import BudgetLimits, LearningLedger, semantic_snapshot
 from noblivion.learning_worker import LearningWorker, ProviderResponse, WorkerSettings
 
 TWO = "Prefer tabs over spaces. Run the tests before each commit."
@@ -274,7 +274,10 @@ def test_note_added_before_the_commit_forces_only_the_missing_comparisons(ledger
     ]
     # Each stored add carries the snapshot that includes the late note.
     assert len(stored) == 2
-    assert all({item[0] for item in snapshot} == {n1, n2, n3} for snapshot in stored)
+    assert all(
+        snapshot == semantic_snapshot([{"note_id": n, "revision": 1} for n in (n1, n2, n3)])
+        for snapshot in stored
+    )
 
 
 def test_note_added_inside_the_commit_race_is_refused_then_compared(ledger, setup, monkeypatch):

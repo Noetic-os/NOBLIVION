@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
 
 from noblivion import config, db
@@ -123,6 +124,9 @@ def _parser() -> argparse.ArgumentParser:
                 help="exclude matching facts and protect active notes with shared sources "
                 "(default: preview)",
             )
+    night = commands.add_parser("night-report")
+    night.add_argument("--date", type=date.fromisoformat)
+    night.add_argument("--json", action="store_true")
     return parser
 
 
@@ -135,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("--root is required for scoped operations")
     path = args.database or config.data_dir() / config.DB_FILE
+    if args.command == "night-report":
+        return _night_report(path, args)
     if args.command == "batch-report":
         return _batch_report(path, args)
     if args.command == "noise-scan":
@@ -163,6 +169,60 @@ def main(argv: list[str] | None = None) -> int:
         print("noblivion learning: " + diagnostic, file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _night_report(path: Path, args: argparse.Namespace) -> int:
+    """Print the saved report or build a closed window read-only (NOBLIVION-294)."""
+    from noblivion.learning_night import latest_report_path, markdown, night_report, report_path
+    from noblivion.learning_runtime import load_settings
+    from noblivion.learning_schedule import (
+        closed_window,
+        local_now,
+        morning_window,
+        schedule_options,
+    )
+
+    try:
+        now = local_now()
+        morning = args.date
+        stored = (
+            report_path(path.parent, morning.isoformat())
+            if morning
+            else latest_report_path(path.parent)
+        )
+        if stored is not None and stored.is_file():
+            result = json.loads(stored.read_text(encoding="utf-8"))
+        else:
+            settings = load_settings(path.parent)
+            options = schedule_options(settings)
+            if options is None or not settings["enabled"]:
+                raise LearningError("no enabled learning window")
+            start, end = (
+                morning_window(options, morning) if morning else closed_window(options, now)
+            )
+            if end > now.timestamp():
+                raise LearningError("learning window is not closed")
+            scopes = {(s["project"], s["root"]) for s in settings["scopes"]}
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON")
+                with db.read_tx(conn):
+                    result = night_report(conn, start, end, scopes)
+            finally:
+                conn.close()
+    except (LearningError, sqlite3.Error, OSError, ValueError) as exc:
+        print(
+            "noblivion learning: "
+            + (str(exc) if isinstance(exc, LearningError) else type(exc).__name__),
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        json.dumps(result, ensure_ascii=False, indent=2) if args.json else markdown(result),
+        end="\n" if args.json else "",
+    )
     return 0
 
 

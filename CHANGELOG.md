@@ -8,6 +8,10 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- Extract jobs in large folders store a digest of every managed note revision and keep only the selected nearest notes in comparison progress. Refreshes reuse valid comparisons and select from the full current note set. Jobs with a saved list snapshot can resume (NOBLIVION-293).
+
+- Reserve 15% of each configured learning window for consolidation by default, rotate folders, and return a merge lease at a call boundary when its share is used and other work is due. Write private morning reports with queue, lesson, call and merge counts. Show a recent alert in the store log, learning status and SessionStart when work waited without a saved or updated lesson. Add `noblivion learning night-report` (NOBLIVION-294).
+
 ## 0.1.53 - 2026-12-22
 
 - Learning context matches prompt words before loading and checking evidence. A context or summary request timeout no longer pauses recall in other sessions. The store logs the method and path of a disconnected request without its query text (NOBLIVION-291).

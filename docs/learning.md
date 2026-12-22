@@ -176,10 +176,25 @@ learning behaves as before and makes no extra request.
   progress kept. It retries at the next window start, or after one hour if that
   is sooner, so a changed window takes effect. The job list shows such a job as
   "stepping aside for other model clients". With no `schedule` block, learning
-  may call at any time. A malformed block (another key, no `window`, a time not
+  may call at any time. A malformed block (an unknown key, no `window`, a time not
   written as two digits each, or a start equal to the end) turns learning off.
   A call that runs at the window end is not stopped; the job stops before its
   next call.
+
+- `schedule.merge_share` reserves part of the window for consolidate jobs.
+  The default is 0.15. The value must be a number from 0 to 1. Set it to 0
+  to claim jobs in creation order. With no schedule, or for a manual run
+  with a plain ledger, jobs also run in creation order. The quota is the
+  share times the actual window length in seconds times the number of worker
+  loops. It includes the elapsed time of merge model calls, capped at each
+  call's reserved time. While quota remains, one merge takes priority over
+  other work. When the quota is used, a merge runs only if no other job is
+  due. A running merge then gives back its lease before its next model call
+  if other work is due. It keeps its completed calls and returns its attempt,
+  without increasing its deferral count. Eligible merge jobs run in order of
+  their last update, oldest first, so folders take turns. Each folder may
+  finish one merge run per window. Local wall time sets the window boundaries,
+  including changes to and from daylight saving time.
 
 - `load_probe` reads a Prometheus-style metrics page. Only `url` is required;
   the other keys show their defaults. A sample matches by its exact name or as
@@ -250,8 +265,36 @@ Limits to know:
   so it can start learning at the window start. A store that stopped is started
   again by the next client, as before.
 - `noblivion learning status` shows these settings under `settings`: the
-  window, whether it is open now, the seconds until it opens, and the strict
-  flag.
+  window, merge share, whether the window is open now, the seconds until it
+  opens, and the strict flag.
+
+### Morning learning report
+
+For enabled learning with a schedule, the store writes a JSON report and a
+short Markdown report for the most recent closed window. The files are
+`<data_dir>/reports/night-YYYY-MM-DD.json` and `night-YYYY-MM-DD.md`.
+The date is the local date of the window end. The store writes each report
+once, including on the next pass if the store was down at the window end.
+The files have mode 0600. The newest 60 report dates are kept.
+
+The report counts sessions read, lessons saved and updated, conflicts and
+rejections, finished jobs and failure reasons, model calls and elapsed model
+time for reading and merging, merge slices done per folder, and waiting work.
+Sessions read counts distinct extraction sessions with a budget row or a finished
+job in the window. It contains no source or note text. Counts use the retained ledger rows and
+the window's start and end. A late report uses the current job progress and
+scope controls, because the ledger does not keep a history of each job state.
+
+An alert appears when work was waiting in an enabled, unpaused scope and
+no lesson was saved or updated. The report gives the likely reason. The alert
+also appears in the store log and in `noblivion learning status`. SessionStart
+shows one short line while the report is less than 24 hours old. A night
+without an alert adds no line.
+
+Run `noblivion learning night-report` to print the latest stored report.
+Add `--date YYYY-MM-DD` to select a date and `--json` for JSON output.
+If the report is missing, the command reads the ledger for the closed window
+without writing a report or making a model call.
 
 ### Batch learning per session
 
@@ -820,7 +863,12 @@ Different applicability, contradictions and uncertain equivalence do not merge.
 A consolidate job works through the notes of its folder in slices of at most
 512 notes, in note order. The job progress keeps the cursor of the next slice
 outside the stage, so a changed note restarts only the current slice. The job
-is done when the last slice is done. A proposal reply with twelve claims splits
+is done when the last slice is done. At most 2n-1 proposal units can occur
+in a slice of n notes. Each unit can produce up to 12 claims. Each claim can
+require one support call and one equivalence call. With 512 notes, the bound
+is 25,575 calls for one slice pass, or 51,150 including one format retry per
+call. A changed note restarts the half-done slice, with earlier slices kept.
+A proposal reply with twelve claims splits
 its unit into two halves, and each half is asked again. A half that also fills a
 reply splits again, so a unit of n notes gives at most 2n-1 units. A single note
 that still fills a reply is recorded as saturated and does not fail the job. A

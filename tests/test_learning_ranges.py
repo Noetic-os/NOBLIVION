@@ -361,10 +361,10 @@ def test_prune_settings_are_opt_in_and_validated():
             learning_runtime.prune_options({"prune": bad})
 
 
-def test_context_items_count_notes_and_zero_when_none(ledger):
+def test_context_items_count_notes_and_zero_when_none(ledger, tmp_path):
     assert ledger.context_items(PROJECT, SCOPE) == 0
     assert learning_runtime.summary(
-        SimpleNamespace(connection=lambda: _Conn(ledger.conn)), PROJECT, SCOPE
+        SimpleNamespace(connection=lambda: _Conn(ledger.conn), data_dir=tmp_path), PROJECT, SCOPE
     ) == {"summary": "", "reason": None, "context_items": 0}
 
 

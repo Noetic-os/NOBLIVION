@@ -19,8 +19,9 @@ from pathlib import Path
 
 from noblivion.learning import LearningLedger, LeaseLost, StepAside
 from noblivion.learning_batch import batch_options
+from noblivion.learning_night import recent_alert, write_report
 from noblivion.learning_probe import LoadProbe, probe_options
-from noblivion.learning_schedule import local_now, schedule_options, window_elapsed, window_wait
+from noblivion.learning_schedule import local_now, open_window, schedule_options, window_wait
 
 log = logging.getLogger("noblivion.learning")
 
@@ -101,6 +102,9 @@ def settings_report(data_dir: Path, now=None) -> dict:
         report["batch"] = {"enabled": batch_options(settings)}
     except ValueError:
         report["batch"] = {"error": "invalid"}
+    alert = recent_alert(data_dir, now=(now or local_now()).timestamp())
+    if alert:
+        report["night_alert"] = alert
     return report
 
 
@@ -141,12 +145,16 @@ def summary(store, project: str, root: str, session_id: str = "") -> dict:
         if not use_allowed(conn, project, root, session_id):
             return {"summary": "", "reason": "memory use disabled"}
         ledger = LearningLedger(conn)
-        return {
+        result = {
             "summary": ledger.summary(project, root, session_id=session_id),
             "reason": None,
             # What a prompt context could draw on. 0 lets the prompt hook skip its call.
             "context_items": ledger.context_items(project, root, session_id),
         }
+        alert = recent_alert(store.data_dir)
+        if alert:
+            result["night_alert"] = alert
+        return result
 
 
 def controls(store, body: dict) -> dict:
@@ -293,12 +301,15 @@ class PooledLedger(LearningLedger):
             return None
         # NOBLIVION-266: outside the night window no job is claimed. A batch item
         # (NOBLIVION-267) is planned inside the claim, so also only in the window.
-        if self._pool.window_wait() > 0:
+        start, quota = self._pool.merge_window()
+        if self._pool.schedule is not None and start is None:
             return None
         # NOBLIVION-269: a folder merged in this window waits for the next one.
-        elapsed = window_elapsed(self._pool.schedule, self._pool.clock())
-        if elapsed is not None:
-            kwargs["window_start"] = time.time() - elapsed
+        if start is not None:
+            kwargs["window_start"] = start
+            kwargs["merge_quota"] = quota
+            if quota > 0:
+                kwargs["scopes"] = self._pool.scopes()
         return super().claim(
             worker_id, lease_seconds=lease_seconds, max_attempts=max_attempts, **kwargs
         )
@@ -332,6 +343,17 @@ class PooledLedger(LearningLedger):
             # is not a call the server runs. One loop at a time checks and
             # reserves, so two loops never pass on the same reading.
             with self._pool.send_lock:
+                start, quota = self._pool.merge_window()
+                if quota > 0 and self.merge_should_yield(
+                    job_id,
+                    lease_token,
+                    start,
+                    quota,
+                    self._pool.max_attempts,
+                    batch_options(self._pool.settings or {}),
+                    self._pool.scopes(),
+                ):
+                    raise StepAside("merge quota", 0)
                 wait = self._pool.probe_hold(own_running=self._pool.in_flight)
                 if wait > 0:
                     raise StepAside("queue", wait)
@@ -461,6 +483,22 @@ class LearningPool:
         """Seconds until the night window opens; 0 inside it or with no window."""
         return window_wait(self.schedule, self.clock())
 
+    def scopes(self):
+        return (
+            {(s["project"], s["root"]) for s in self.settings["scopes"]}
+            if self.settings is not None
+            else None
+        )
+
+    def merge_window(self):
+        """Window start and reserved model seconds (NOBLIVION-294)."""
+        schedule, now = self.schedule, self.clock()
+        bounds = open_window(schedule, now)
+        if bounds is None:
+            return None, 0
+        start, end = bounds
+        return start, schedule["merge_share"] * (end - start) * self.slots.limit
+
     def step_aside(self) -> float:
         """Seconds a worker loop waits before it claims a job; 0 when it may go on.
 
@@ -577,6 +615,10 @@ class LearningPool:
         try:
             with self.store.connection() as conn:
                 ledger = LearningLedger(conn)
+                try:
+                    write_report(conn, self.store.data_dir, settings, self.clock())
+                except Exception as exc:  # noqa: BLE001 - a report must never stop learning
+                    log.warning("learning night report failed: %s", type(exc).__name__)
                 options = prune_options(settings)
                 if options is not None and time.monotonic() - self._last_prune >= PRUNE_INTERVAL:
                     self._last_prune = time.monotonic()
@@ -605,6 +647,7 @@ class LearningPool:
                 max_attempts=self.max_attempts,
                 limits=self.budget if settings else None,
                 call_seconds=self.call_seconds,
+                window_start=self.merge_window()[0],
                 **extra,
             )
 

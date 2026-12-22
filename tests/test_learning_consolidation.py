@@ -1568,3 +1568,89 @@ def test_the_saved_progress_keeps_a_claim_count_not_the_claim_ids(ledgers, monke
     ids = [r[0] for r in ledger.conn.execute("SELECT claim_id FROM learning_claims")]
     assert [i for i in ids if i != claim["claim_id"] and i in outside] == []
     assert progress["claims"] == result["claims"] == len(ids) - 1
+
+
+def test_merge_yields_at_the_next_call_and_resumes(ledgers, tmp_path):
+    """NOBLIVION-294: keep an answered proposal and give back the attempt."""
+    from noblivion.learning_runtime import PooledLedger
+    from test_learning_night_window import manual_pool
+    from test_learning_parallel import FakeStore
+
+    ledger, _, _, _, _ = seeded(ledgers)
+    merge = ledger.enqueue_derivation("test", "demo", "B")
+    other = ledger.enqueue_derivation("test", "demo", "B", kind="draft")
+    (tmp_path / "pool").mkdir()
+    pool = manual_pool(
+        FakeStore(tmp_path / "pool"),
+        schedule={"window": "22:00-06:00", "merge_share": 0.00001},
+    )
+
+    class TimedLedger(PooledLedger):
+        def settle(self, reservation_id, **actuals):
+            super().settle(reservation_id, **actuals)
+            # Charge a measured second without waiting in the test.
+            self.conn.execute(
+                "UPDATE learning_budget SET created_at=updated_at-1 WHERE id=?",
+                (reservation_id,),
+            )
+
+    provider = SliceProvider()
+    worker = slice_worker(TimedLedger(ledger.conn, pool), provider)
+    result = worker.run_once()
+    assert result == {"status": "deferred", "job_id": merge, "error": "Merge quota used"}
+    assert pool.slots.used == 0
+    assert len(provider.requests) == 1
+    row = ledger.conn.execute("SELECT * FROM learning_jobs WHERE id=?", (merge,)).fetchone()
+    assert row["attempts"] == 0 and row["status"] == "pending"
+    progress = json.loads(row["progress"])
+    assert "returned_deferrals" not in progress
+    assert progress["derivation"]["next_unit"] == 1
+    assert worker.run_once()["job_id"] == other
+    assert worker.run_once()["status"] == "done"
+    assert len(provider.proposals()) == 1
+    assert len(provider.requests) >= 2
+
+
+def test_merge_with_a_slice_cursor_precedes_a_fresh_copy(ledgers, monkeypatch, tmp_path):
+    """NOBLIVION-294: rotation must preserve completed slices after a snapshot reset."""
+    from noblivion.learning_runtime import PooledLedger
+    from test_learning_night_window import manual_pool
+    from test_learning_parallel import FakeStore
+
+    ledger, _, _, _, _ = seeded(ledgers)
+    for n in (3, 4, 5):
+        learn(ledger, n, f"The cobalt otter worker {n} uses a separate directory.")
+    with_settings(monkeypatch, max_notes=1)
+    order = [n["note_id"] for n in ledger.current_notes("test", "demo")]
+    merge = ledger.enqueue_derivation("test", "demo", "B")
+    (tmp_path / "pool").mkdir()
+    pool = manual_pool(FakeStore(tmp_path / "pool"))
+
+    class ChangingProvider(SliceProvider):
+        def complete(self, messages, **kwargs):
+            data = json.loads(messages[-1]["content"])
+            if (
+                not getattr(self, "copy", None)
+                and "claim" in data
+                and data["other_current_notes"][0]["note_id"] == order[4]
+            ):
+                self.added = learn(ledger, 45, "The cobalt otter service logs to stderr.")
+                self.copy = ledger.enqueue_derivation("test", "demo", "C")
+            return super().complete(messages, **kwargs)
+
+    provider = ChangingProvider()
+    worker = slice_worker(PooledLedger(ledger.conn, pool), provider)
+    assert worker.run_once()["error"] == "SemanticSnapshotChanged"
+    status, progress = job_progress(ledger, merge)
+    assert status == "pending" and progress["slices_done"] == 4
+    assert "derivation" not in progress and progress["slice_after"]
+    assert provider.copy != merge
+    ledger.conn.execute(
+        "UPDATE learning_jobs SET next_attempt=? WHERE id=?", (time.time() + 60, merge)
+    )
+    assert PooledLedger(ledger.conn, pool).claim("waiting") is None
+    ledger.conn.execute("UPDATE learning_jobs SET next_attempt=0")
+    result = worker.run_once()
+    assert result["job_id"] == merge and result["status"] == "done"
+    assert provider.proposals() == [*[[n] for n in order], [provider.added["note_id"]], [order[4]]]
+    assert job_progress(ledger, merge)[1]["slices_done"] == 6
