@@ -898,6 +898,8 @@ of that unit, and the active claims that cite one of them. A check that still
 does not fit the input limit or reaches the output limit is recorded as overflow
 and does not fail the job. A support overflow leaves the claim staged. An
 equivalence overflow leaves the supported claim active without merging it.
+An invalid answer, also after the format retry, is handled like the output
+limit: a proposal unit splits, and a check is recorded as overflow.
 This also applies when the format retry reaches the output limit. The job
 clears the request hold and format retry in the checkpoint that records the
 skip or split. Pending consolidate jobs from 0.1.54 and 0.1.55 can resume

@@ -2238,3 +2238,34 @@ def test_a_merge_step_that_always_fails_still_exhausts_the_job(ledgers):
     row = ledger.conn.execute("SELECT status FROM learning_jobs WHERE id=?", (ident,)).fetchone()
     assert row["status"] == "exhausted"
     assert list(provider.seen.values()) == [worker.settings.max_attempts]
+
+
+@pytest.mark.parametrize("answer", ["{}", "{"])
+@pytest.mark.parametrize("key", ["notes", "claim", "candidate"])
+def test_an_invalid_answer_does_not_end_the_merge(ledgers, key, answer):
+    ledger, *_ = seeded(ledgers)
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+
+    class InvalidOnce(SliceProvider):
+        bad = None
+
+        def complete(self, messages, **kwargs):
+            task = messages[-1]["content"]
+            if key in json.loads(task) and self.bad in (None, task):
+                self.bad = task
+                return ProviderResponse(answer, 10)
+            return super().complete(messages, **kwargs)
+
+    provider = InvalidOnce(first_claims=2)
+    result = slice_worker(ledger, provider).run_once()
+    assert result["status"] == "done"
+    _, progress = job_progress(ledger, ident)
+    assert "format_repair" not in progress
+    if key == "notes":
+        assert progress["derivation"]["units"] == [[0, 1], [0], [1]]
+    else:
+        name = "support" if key == "claim" else "equivalence"
+        claim_id = json.loads(provider.bad)[key]["claim_id"]
+        assert progress["derivation"]["overflow"] == [
+            {"claim_id": claim_id, "reason": f"{name} invalid answer"}
+        ]

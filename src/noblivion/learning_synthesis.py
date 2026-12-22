@@ -531,6 +531,15 @@ def _answered_call(
     return answers[claim_id]["response"]
 
 
+def _unusable_answer(exc):
+    """Name why one request gave no usable answer; raise any other provider error."""
+    if not isinstance(exc, ProviderError):
+        return "invalid answer"
+    if exc.reason != "length":
+        raise exc
+    return "output limit"
+
+
 @contextlib.contextmanager
 def _drop_refused_answer(ledger, job, state, stage, claim_id):
     """Drop an answer the store refuses, so the next attempt asks again."""
@@ -599,10 +608,9 @@ def _run_stage(
                     f"synthesis:propose:{index}",
                     PROPOSAL_SCHEMA,
                 )
-            except ProviderError as exc:
-                if exc.reason != "length":
-                    raise
-                split_reason = "synthesis proposal output limit"
+            except (ProviderError, ValidationError) as exc:
+                cause = _unusable_answer(exc)
+                split_reason = f"synthesis proposal {cause}"
                 state.pop("output_limit_hold", None)
                 stage["proposals"] = []
             state.pop("format_repair", None)
@@ -699,12 +707,11 @@ def _run_stage(
                         SUPPORT_SCHEMA,
                         validated_call,
                     )[0]
-                except ProviderError as exc:
-                    if exc.reason != "length":
-                        raise
+                except (ProviderError, ValidationError) as exc:
+                    cause = _unusable_answer(exc)
                     state.pop("output_limit_hold", None)
                     stage.setdefault("overflow", []).append(
-                        {"claim_id": claim["claim_id"], "reason": "support output limit"}
+                        {"claim_id": claim["claim_id"], "reason": f"support {cause}"}
                     )
                 else:
                     _assert_snapshot(ledger, job, snapshot)
@@ -782,14 +789,13 @@ def _run_stage(
                             EQUIVALENCE_SCHEMA,
                             validated_call,
                         )
-                    except ProviderError as exc:
-                        if exc.reason != "length":
-                            raise
+                    except (ProviderError, ValidationError) as exc:
+                        cause = _unusable_answer(exc)
                         state.pop("output_limit_hold", None)
                         stage.setdefault("overflow", []).append(
                             {
                                 "claim_id": candidate["claim_id"],
-                                "reason": "equivalence output limit",
+                                "reason": f"equivalence {cause}",
                             }
                         )
                     else:
