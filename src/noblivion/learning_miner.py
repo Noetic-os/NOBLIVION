@@ -369,6 +369,9 @@ def validate_lesson(raw, rows):
     category, scope = raw.get("category"), raw.get("scope")
     if category not in CATEGORIES or scope not in SCOPES:
         return None, "invalid_lesson"
+    if category in ("fact", "fix"):
+        # As in the extraction contract: only a rule can apply to every project.
+        scope = "project"
     fields = {key: raw.get(key) for key in LIMITS}
     if any(not isinstance(value, str) for value in fields.values()):
         return None, "invalid_lesson"

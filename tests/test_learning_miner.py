@@ -181,7 +181,7 @@ def test_secret_row_and_request():
         ("tool", "preference", "project", "human_proof_required"),
         ("tool", "workflow", "project", "human_proof_required"),
         ("tool", "decision", "project", "human_proof_required"),
-        ("tool", "fact", "general", "human_proof_required"),
+        ("tool", "preference", "general", "human_proof_required"),
         ("user", "fix", "project", "tool_proof_required"),
     ],
 )
@@ -489,3 +489,31 @@ def test_wait_for_idle_queue(harness, monkeypatch):
     monkeypatch.setattr(harness.time, "sleep", waits.append)
     harness.wait_for_idle_queue()
     assert waits == [2]
+
+
+def test_a_general_fact_becomes_a_project_fact():
+    text = "The build cache is removed when the disk is full."
+    source = {
+        "id": "s1",
+        "role": "tool",
+        "content": text,
+        "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "observed_at": "2026-12-01T10:00:00Z",
+        "metadata": {"kind": "tool_result", "direct_user": False},
+    }
+    rows, _ = prepare_rows([source])
+    raw = {
+        "category": "fact",
+        "scope": "general",
+        "title": "Build cache",
+        "when": "The disk is full",
+        "lesson": "The build cache is removed when the disk is full.",
+        "why": "",
+        "questions": ["What happens to the cache?", "When is it removed?"],
+        "quotes": [{"row": 1, "quote": "not in the source"}, {"row": 1, "quote": text}],
+    }
+    lesson, reason = validate_lesson(raw, {1: rows[0]})
+    assert reason is None
+    assert lesson["scope"] == "project"
+    # The quote that is not in the source is gone; the exact one is the proof.
+    assert [q["quote"] for q in lesson["quotes"]] == [text]
