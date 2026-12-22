@@ -416,6 +416,47 @@ def test_prune_keeps_links_and_progress_of_live_and_recent_consolidate_jobs(ledg
     assert count(ledger, "learning_job_sources") == 2
 
 
+def assistant_source(ledger, number):
+    ledger.conn.execute(
+        "INSERT INTO learning_sources (id,project,root,session_id,source_client,role,content,"
+        "sha256,observed_at,metadata,created_at) SELECT ?,project,root,session_id,source_client,"
+        "'assistant',content,sha256,observed_at,metadata,? "
+        "FROM learning_sources WHERE id='source-s1-1'",
+        (f"assistant-{number}", time.time()),
+    )
+
+
+@pytest.mark.parametrize("status", ["done", "cancelled"])
+def test_a_draft_job_each_day_does_not_keep_old_assistant_sources(ledger, status):
+    note_and_consolidate_job(ledger)
+    ledger.conn.execute("DELETE FROM learning_jobs WHERE kind='consolidate'")
+    left = []
+    for day in range(1, 41):
+        age(ledger, 1)
+        assistant_source(ledger, day)
+        draft = ledger.enqueue_derivation(PROJECT, SCOPE, f"day-{day}", kind="draft")
+        linked = "SELECT count(*) FROM learning_job_sources WHERE job_id=?"
+        assert ledger.conn.execute(linked, (draft,)).fetchone()[0] >= min(day, 14)
+        ledger.conn.execute("UPDATE learning_jobs SET status=? WHERE id=?", (status, draft))
+        ledger.prune(pending_days=14, retention_days=14)
+        left.append(count(ledger, "learning_sources WHERE role='assistant'"))
+    assert left[13:] == [14] * 27
+    assert count(ledger, "learning_job_sources") == 0
+    assert count(ledger, "learning_jobs WHERE kind='draft'") == 40
+
+
+@pytest.mark.parametrize("status", ["pending", "leased", "exhausted"])
+def test_prune_keeps_the_links_of_a_draft_job_that_can_still_run(ledger, status):
+    note_and_consolidate_job(ledger)
+    ledger.conn.execute("DELETE FROM learning_jobs WHERE kind='consolidate'")
+    assistant_source(ledger, 1)
+    draft = ledger.enqueue_derivation(PROJECT, SCOPE, kind="draft")
+    ledger.conn.execute("UPDATE learning_jobs SET status=? WHERE id=?", (status, draft))
+    links = count(ledger, "learning_job_sources")
+    assert links == 2 and ledger.prune()["links"] == 0
+    assert count(ledger, "learning_job_sources") == links
+
+
 def test_enqueue_of_the_same_notes_after_prune_returns_the_kept_job(ledger):
     _, merge = note_and_consolidate_job(ledger)
     ledger.conn.execute("UPDATE learning_jobs SET status='done' WHERE id=?", (merge,))

@@ -8,7 +8,7 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
-- `noblivion learning prune` and the hourly prune also drop the source links and budget rows of finished consolidation and draft jobs past retention, and clear the saved progress of finished job rows that stay. The output counts these rows as `progress_cleared` (NOBLIVION-143).
+- `noblivion learning prune` and the hourly prune also drop the source links and budget rows of finished consolidation and draft jobs past retention, drop the source links of done and cancelled draft jobs at once, and clear the saved progress of finished job rows that stay. The output counts these rows as `progress_cleared` (NOBLIVION-143).
 
 ## 0.1.55 - 2026-12-22
 

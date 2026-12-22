@@ -197,6 +197,9 @@ def prune(
       a decision names it. The row of another kind stays: it is the receipt that stops a
       second job for the same notes. A row that stays loses its progress, because
       ``forget`` finds the text quoted there only through the source links (NOBLIVION-143).
+    - A done or cancelled draft job loses its source links at once. Each draft job links
+      every assistant source of its folder, so a new one per merge would keep old sources
+      for good. Its progress holds only draft ids, so ``forget`` does not need the links.
     - An eligible source older than ``retention_days`` goes when no note, claim, draft or
       live job uses it. Conflict decisions also pin their cited sources: inspection
       revalidates those citations against the source text.
@@ -243,6 +246,10 @@ def prune(
         ).rowcount
         + conn.execute(
             "DELETE FROM learning_job_ranges WHERE job_id IN (" + dead + ")", (old,)
+        ).rowcount
+        + conn.execute(
+            "DELETE FROM learning_job_sources WHERE job_id IN (SELECT id FROM learning_jobs "
+            "WHERE kind='draft' AND status IN ('done','cancelled'))"
         ).rowcount
     )
     counts["extraction_pages"] = conn.execute(

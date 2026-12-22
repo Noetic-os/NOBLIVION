@@ -744,7 +744,8 @@ Pruning deletes data, so it is off until you ask. Run `noblivion learning prune`
 would drop (nothing is changed), and add `--apply` to drop it. It cancels pending extraction jobs
 whose creation and newest capture are older than `--pending-days` (14), drops expired source links,
 budget rows and extraction pages of terminal jobs after `--retention-days` (14), and drops old
-eligible sources that no note, claim, draft, conflict or live job uses. An exhausted job within
+eligible sources that no note, claim, draft, conflict or live job uses. A done or cancelled draft
+job loses its source links at the next prune, without that wait. An exhausted job within
 `--retention-days` keeps its sources and pages, so `noblivion learning retry` can still run it.
 Retry does not reset the age of the job: when its creation and its newest capture are older than
 `--pending-days`, the next prune cancels the retried job while it is still pending. Audit-linked job rows,
