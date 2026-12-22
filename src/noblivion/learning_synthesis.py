@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import time
 
 from . import db
 from .learning_consolidation import ConsolidationLedger, frozen_note_snapshot, note_slice
-from .learning_extract import ResponseFormatError, ValidationError, contains_secret
+from .learning_extract import (
+    ResponseFormatError,
+    SynthesisReplyInvalid,
+    ValidationError,
+    contains_secret,
+)
 from .learning_values import (
+    AnswerRefused,
     LearningError,
     ProposalRejected,
     SemanticSnapshotChanged,
@@ -142,7 +147,7 @@ def _parse(raw, key, maximum):
         or len(value[key]) > maximum
         or contains_secret(raw)
     ):
-        raise ValidationError("invalid synthesis response")
+        raise SynthesisReplyInvalid("invalid synthesis response")
     return value[key]
 
 
@@ -158,7 +163,7 @@ def _proposals(raw, unit, store):
             "scope",
             "support_ids",
         }:
-            raise ValidationError("invalid synthesis claim fields")
+            raise SynthesisReplyInvalid("invalid synthesis claim fields")
         ids = proposal["support_ids"]
         if (
             not isinstance(ids, list)
@@ -166,7 +171,7 @@ def _proposals(raw, unit, store):
             or any(not isinstance(i, str) or i not in lookup for i in ids)
             or len(set(ids)) != len(ids)
         ):
-            raise ValidationError("synthesis fabricated or duplicated support")
+            raise SynthesisReplyInvalid("synthesis fabricated or duplicated support")
         result.append(
             {
                 **{k: proposal[k] for k in ("statement", "kind", "category", "scope")},
@@ -183,7 +188,7 @@ def _verdict(raw, claim):
         or not isinstance(verdicts[0], dict)
         or set(verdicts[0]) != {"claim_id", "relation", "complete", "support_ids", "conflicts"}
     ):
-        raise ValidationError("missing complete synthesis support verdict")
+        raise SynthesisReplyInvalid("missing complete synthesis support verdict")
     verdict = verdicts[0]
     required = sorted(s["support_id"] for s in claim["supports"])
     if (
@@ -192,11 +197,12 @@ def _verdict(raw, claim):
         or not isinstance(verdict["support_ids"], list)
         or not all(isinstance(s, str) for s in verdict["support_ids"])
         or sorted(verdict["support_ids"]) != required
+        or not isinstance(verdict["relation"], str)
         or verdict["relation"] not in {"supported", "unsupported", "uncertain", "contradictory"}
         or not isinstance(verdict["conflicts"], list)
         or not all(isinstance(s, str) for s in verdict["conflicts"])
     ):
-        raise ValidationError("incomplete synthesis support or invalid verdict")
+        raise SynthesisReplyInvalid("incomplete synthesis support or invalid verdict")
     return verdicts
 
 
@@ -204,18 +210,20 @@ def _equivalence(raw, targets):
     relations = _parse(raw, "relations", 64)
     expected = {c["claim_id"]: c["revision"] for c in targets}
     if len(relations) != len(expected):
-        raise ValidationError("incomplete claim equivalence response")
+        raise SynthesisReplyInvalid("incomplete claim equivalence response")
     seen = set()
     for relation in relations:
         if (
             not isinstance(relation, dict)
             or set(relation) != {"target_id", "target_revision", "relation"}
+            or not isinstance(relation["target_id"], str)
+            or not isinstance(relation["relation"], str)
             or relation["target_id"] not in expected
             or relation["target_id"] in seen
             or relation["target_revision"] != expected[relation["target_id"]]
             or relation["relation"] not in {"equivalent", "distinct", "contradictory", "uncertain"}
         ):
-            raise ValidationError("invalid claim equivalence response")
+            raise SynthesisReplyInvalid("invalid claim equivalence response")
         seen.add(relation["target_id"])
     return relations
 
@@ -531,26 +539,60 @@ def _answered_call(
     return answers[claim_id]["response"]
 
 
-def _unusable_answer(exc):
-    """Name why one request gave no usable answer; raise any other provider error."""
-    if not isinstance(exc, ProviderError):
-        return "invalid answer"
-    if exc.reason != "length":
-        raise exc
-    return "output limit"
+def _run_check(
+    ledger,
+    job,
+    state,
+    stage,
+    claim_id,
+    kind,
+    messages,
+    validate,
+    step,
+    schema,
+    validated_call,
+    commit,
+):
+    """Ask for one check of a claim and commit it, or record why it is skipped.
 
-
-@contextlib.contextmanager
-def _drop_refused_answer(ledger, job, state, stage, claim_id):
-    """Drop an answer the store refuses, so the next attempt asks again."""
-    try:
-        yield
-    except SemanticSnapshotChanged:
-        raise
-    except LearningError:
-        stage["answers"].pop(claim_id, None)
-        ledger.checkpoint(job["id"], job["lease_token"], state)
-        raise
+    A bad answer ends only this check, never the job (NOBLIVION-280). The store
+    can refuse a well-formed answer. Ask once more then, because the same request
+    can get the same answer each time. The mark is saved, so a resume counts it.
+    """
+    while True:
+        try:
+            commit(
+                _answered_call(
+                    ledger,
+                    job,
+                    state,
+                    stage,
+                    claim_id,
+                    messages,
+                    validate,
+                    step,
+                    schema,
+                    validated_call,
+                )
+            )
+            break
+        except ProviderError as exc:
+            if exc.reason != "length":
+                raise
+            state.pop("output_limit_hold", None)
+            reason = f"{kind} output limit"
+        except SynthesisReplyInvalid:
+            reason = f"invalid {kind} reply"
+        except AnswerRefused as exc:
+            if stage.get("refused") != claim_id:
+                stage["refused"] = claim_id
+                stage["answers"].pop(claim_id)
+                ledger.checkpoint(job["id"], job["lease_token"], state)
+                continue
+            reason = str(exc)
+        stage.setdefault("overflow", []).append({"claim_id": claim_id, "reason": reason})
+        break
+    stage.pop("refused", None)
 
 
 def _run_stage(
@@ -608,9 +650,13 @@ def _run_stage(
                     f"synthesis:propose:{index}",
                     PROPOSAL_SCHEMA,
                 )
-            except (ProviderError, ValidationError) as exc:
-                cause = _unusable_answer(exc)
-                split_reason = f"synthesis proposal {cause}"
+            except SynthesisReplyInvalid:
+                split_reason = "invalid synthesis proposal reply"
+                stage["proposals"] = []
+            except ProviderError as exc:
+                if exc.reason != "length":
+                    raise
+                split_reason = "synthesis proposal output limit"
                 state.pop("output_limit_hold", None)
                 stage["proposals"] = []
             state.pop("format_repair", None)
@@ -658,7 +704,6 @@ def _run_stage(
                 )
         stage.pop("proposals", None)
         stage["next_unit"] = index + 1
-        # Rare errors over hundreds of calls must not exhaust a merge that advances.
         ledger.checkpoint(job["id"], job["lease_token"], state, renew_attempts=True)
         index += 1
     for index in range(stage["next_support"], len(stage["staged"])):
@@ -691,39 +736,35 @@ def _run_stage(
                     {"claim_id": claim["claim_id"], "reason": "complete support input limit"}
                 )
             else:
-                try:
-                    verdict = _answered_call(
-                        ledger,
-                        job,
-                        state,
-                        stage,
-                        claim["claim_id"],
-                        [
-                            {"role": "system", "content": SUPPORT_PROMPT},
-                            {"role": "user", "content": canonical_json(task)},
-                        ],
-                        lambda raw, claim=claim: _verdict(raw, claim),
-                        f"synthesis:support:{index}",
-                        SUPPORT_SCHEMA,
-                        validated_call,
-                    )[0]
-                except (ProviderError, ValidationError) as exc:
-                    cause = _unusable_answer(exc)
-                    state.pop("output_limit_hold", None)
-                    stage.setdefault("overflow", []).append(
-                        {"claim_id": claim["claim_id"], "reason": f"support {cause}"}
-                    )
-                else:
+
+                def admit(verdicts, claim=claim):
                     _assert_snapshot(ledger, job, snapshot)
-                    with _drop_refused_answer(ledger, job, state, stage, claim["claim_id"]):
-                        store.admit(
-                            claim["claim_id"],
-                            verdict,
-                            job_id=job["id"],
-                            lease_token=job["lease_token"],
-                            expected_snapshot=snapshot,
-                            frozen_notes=True,
-                        )
+                    store.admit(
+                        claim["claim_id"],
+                        verdicts[0],
+                        job_id=job["id"],
+                        lease_token=job["lease_token"],
+                        expected_snapshot=snapshot,
+                        frozen_notes=True,
+                    )
+
+                _run_check(
+                    ledger,
+                    job,
+                    state,
+                    stage,
+                    claim["claim_id"],
+                    "support",
+                    [
+                        {"role": "system", "content": SUPPORT_PROMPT},
+                        {"role": "user", "content": canonical_json(task)},
+                    ],
+                    lambda raw, claim=claim: _verdict(raw, claim),
+                    f"synthesis:support:{index}",
+                    SUPPORT_SCHEMA,
+                    validated_call,
+                    admit,
+                )
         stage.get("answers", {}).pop(claim["claim_id"], None)
         stage["next_support"] = index + 1
         state.pop("format_repair", None)
@@ -773,42 +814,35 @@ def _run_stage(
                         }
                     )
                 else:
-                    try:
-                        relations = _answered_call(
-                            ledger,
-                            job,
-                            state,
-                            stage,
+
+                    def reconcile(relations, candidate=candidate, expected=claim_snapshot):
+                        store.reconcile_equivalence(
                             candidate["claim_id"],
-                            [
-                                {"role": "system", "content": EQUIVALENCE_PROMPT},
-                                {"role": "user", "content": canonical_json(task)},
-                            ],
-                            lambda raw, targets=targets: _equivalence(raw, targets),
-                            f"synthesis:equivalence:{index}",
-                            EQUIVALENCE_SCHEMA,
-                            validated_call,
+                            relations,
+                            expected_claims=expected,
+                            expected_notes=snapshot,
+                            job_id=job["id"],
+                            lease_token=job["lease_token"],
+                            frozen_notes=True,
                         )
-                    except (ProviderError, ValidationError) as exc:
-                        cause = _unusable_answer(exc)
-                        state.pop("output_limit_hold", None)
-                        stage.setdefault("overflow", []).append(
-                            {
-                                "claim_id": candidate["claim_id"],
-                                "reason": f"equivalence {cause}",
-                            }
-                        )
-                    else:
-                        with _drop_refused_answer(ledger, job, state, stage, candidate["claim_id"]):
-                            store.reconcile_equivalence(
-                                candidate["claim_id"],
-                                relations,
-                                expected_claims=claim_snapshot,
-                                expected_notes=snapshot,
-                                job_id=job["id"],
-                                lease_token=job["lease_token"],
-                                frozen_notes=True,
-                            )
+
+                    _run_check(
+                        ledger,
+                        job,
+                        state,
+                        stage,
+                        candidate["claim_id"],
+                        "equivalence",
+                        [
+                            {"role": "system", "content": EQUIVALENCE_PROMPT},
+                            {"role": "user", "content": canonical_json(task)},
+                        ],
+                        lambda raw, targets=targets: _equivalence(raw, targets),
+                        f"synthesis:equivalence:{index}",
+                        EQUIVALENCE_SCHEMA,
+                        validated_call,
+                        reconcile,
+                    )
         stage.get("answers", {}).pop(candidate["claim_id"], None)
         stage["next_equivalence"] = index + 1
         state.pop("format_repair", None)

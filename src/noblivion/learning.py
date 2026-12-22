@@ -1115,7 +1115,7 @@ class LearningLedger:
         *,
         renew_attempts: bool = False,
     ) -> None:
-        """Save progress. ``renew_attempts`` leaves only the current attempt counted."""
+        """Save the progress. A finished step renews the attempts (NOBLIVION-280)."""
         if not isinstance(progress, dict):
             raise LearningError("invalid job progress")
         serialized = canonical_json(progress)
@@ -1126,7 +1126,7 @@ class LearningLedger:
             self.validate_lease(job_id, lease_token)
             self.conn.execute(
                 "UPDATE learning_jobs SET progress=?,updated_at=?,"
-                "attempts=CASE WHEN ? THEN min(attempts,1) ELSE attempts END WHERE id=?",
+                "attempts=CASE WHEN ? THEN 1 ELSE attempts END WHERE id=?",
                 (serialized, time.time(), renew_attempts, job_id),
             )
 

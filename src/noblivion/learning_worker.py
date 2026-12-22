@@ -47,6 +47,7 @@ from .learning_extract import (
     ResponseFormatError,
     ResponseRejected,
     SemanticAnswerRejected,
+    SynthesisReplyInvalid,
     ValidationError,
     build_windows,
     contains_secret,
@@ -1926,8 +1927,11 @@ class LearningWorker:
         Mark before submission, so a crash cannot cause an uncounted retry. An
         accepted retry is cached before returning, then removed atomically with
         caller progress. A crash before that cache commits leaves an uncertain
-        consumed retry, which fails closed and needs an explicit job retry.
+        consumed retry, which fails closed and needs an explicit job retry. A
+        merge splits or skips that one step instead (NOBLIVION-280).
         """
+        extraction = job.get("kind", "extract") == "extract"
+        exhausted = ValidationError if extraction else SynthesisReplyInvalid
         repair = state.get("format_repair")
         if repair is None:
             response = self._call(job, messages, state=state, response_schema=schema)
@@ -1949,7 +1953,7 @@ class LearningWorker:
                 raise ValidationError("invalid durable accepted retry")
             return repair["accepted"]
         if repair["calls"] and not state.get("output_limit_hold"):
-            raise ValidationError("format retry already consumed")
+            raise exhausted("format retry already consumed")
 
         def consume():
             repair["calls"] = 1
@@ -1963,7 +1967,7 @@ class LearningWorker:
         try:
             accepted = validate(response.content)
         except ResponseFormatError as exc:
-            raise ValidationError("invalid JSON after bounded format retry") from exc
+            raise exhausted("invalid JSON after bounded format retry") from exc
         repair["accepted"] = accepted
         self.ledger.checkpoint(job["id"], job["lease_token"], state)
         return accepted

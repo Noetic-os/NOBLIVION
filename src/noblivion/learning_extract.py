@@ -254,6 +254,10 @@ class ResponseFormatError(ValidationError):
     """Only invalid JSON syntax permits a bounded, newly generated response."""
 
 
+class SynthesisReplyInvalid(ValidationError):
+    """A synthesis reply is unusable; the merge splits or skips that step (NOBLIVION-280)."""
+
+
 class SemanticAnswerRejected(ValidationError):
     """A parsed semantic answer does not match its task (NOBLIVION-240).
 

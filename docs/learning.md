@@ -870,8 +870,8 @@ changes or is superseded, the job refreshes only the units that contain that
 note. When a source is excluded or forgotten, the jobs that read it are
 cancelled and their progress is erased. The job keeps finished work from other
 units and reuses a saved support or equivalence answer when its complete
-request still matches. If the store refuses an answer, the job drops it and the
-next attempt asks again. The commit
+request still matches. If the store refuses the content of an answer, the job
+drops it and asks once more. The commit
 transaction checks the revisions of all notes in the frozen slice and the
 applicable claim revisions. The job loads note text from the current revisions
 and keeps only note IDs and revisions in the unit list. Jobs from 0.1.54 can
@@ -898,16 +898,20 @@ of that unit, and the active claims that cite one of them. A check that still
 does not fit the input limit or reaches the output limit is recorded as overflow
 and does not fail the job. A support overflow leaves the claim staged. An
 equivalence overflow leaves the supported claim active without merging it.
-An invalid answer, also after the format retry, is handled like the output
-limit: a proposal unit splits, and a check is recorded as overflow.
 This also applies when the format retry reaches the output limit. The job
 clears the request hold and format retry in the checkpoint that records the
 skip or split. Pending consolidate jobs from 0.1.54 and 0.1.55 can resume
 without sending the held request again. A refresh keeps limit records from
 unchanged units and checks affected claims again (NOBLIVION-294).
-Each finished unit, support check and equivalence check renews the attempts of
-a consolidate job. So `max_attempts` limits the failures at one step, not the
-failures over the whole merge.
+One bad answer does not end a consolidate job (NOBLIVION-280). An invalid reply,
+a second reply with invalid JSON, or a failed format retry splits the
+proposal unit, or records a single note as saturated. For a support or
+equivalence check, the job records the claim as overflow with the reason. It
+does the same when the store refuses the content of the second answer, for
+example a conflict that is not a claim ID. A finished proposal unit or check
+renews the attempts of the job, so only `max_attempts` failures at the same
+step end it. An unsafe request, changed derivation settings and all other
+store refusals still fail the job.
 So a claim that contradicts a note outside its unit can pass (NOBLIVION-284).
 Correction, supersession, exclusion, forgetting and root use-off synchronously
 withdraw transitive descendants before returning. Reads independently validate
