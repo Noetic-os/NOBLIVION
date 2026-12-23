@@ -18,7 +18,14 @@ from .learning_extract import (
     contains_injection,
     source_date,
 )
-from .learning_miner_gate import SUPPORTED_LIMIT, SUPPORTED_PROMPT, USEFUL_LIMIT, USEFUL_PROMPT
+from .learning_miner_gate import (
+    ADDED_LIMIT,
+    ADDED_PROMPT,
+    SUPPORTED_LIMIT,
+    SUPPORTED_PROMPT,
+    USEFUL_LIMIT,
+    USEFUL_PROMPT,
+)
 from .learning_nearest import nearest_targets
 from .learning_worker import ProviderError, unsafe_request
 from .miner import HARNESS_PREFIXES, is_harness_turn
@@ -1029,6 +1036,22 @@ def trim_lesson(lesson, extra):
     return {**trimmed, "id": lesson_id(trimmed)}
 
 
+_STATEMENT = re.compile(
+    r"""(?<=[.!?])\s+(?=[A-Z0-9`"'/~(])|(?<=;)\s+|,\s+(?=so\s)|,?\s+(?=(?:because|which means)\s)"""
+)
+
+
+def statements(text):
+    """Split a lesson into its sentences and its added causes and results."""
+    masked = re.sub(r"`[^`]+`", lambda match: "`" + "x" * (len(match[0]) - 2) + "`", text)
+    parts, start = [], 0
+    for border in _STATEMENT.finditer(masked):
+        if border.start() - start >= 20 and len(text) - border.end() >= 12:
+            parts.append(text[start : border.start()])
+            start = border.end()
+    return [*parts, text[start:]]
+
+
 def lesson_view(lesson):
     return {key: lesson[key] for key in ("id", "category", "scope", *LIMITS, "questions")}
 
@@ -1207,9 +1230,7 @@ class Miner:
                 break
         return {}
 
-    def gate_score(self, step, prompt, lesson):
-        payload = check_payload(lesson)[0]
-        del payload["id"]
+    def gate_score(self, step, prompt, payload):
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
@@ -1258,12 +1279,14 @@ class Miner:
         passing = []
         for lesson in lessons:
             ident = lesson["id"]
+            payload = check_payload(lesson)[0]
+            del payload["id"]
             for key, prompt, limit in (
                 ("useful", USEFUL_PROMPT, USEFUL_LIMIT),
                 ("supported", SUPPORTED_PROMPT, SUPPORTED_LIMIT),
             ):
                 step = "gate_" + key
-                score = self.gate_score(step, prompt, lesson)
+                score = self.gate_score(step, prompt, payload)
                 scores[ident][step] = score
                 if score is None:
                     break
@@ -1275,8 +1298,31 @@ class Miner:
                     }
                     break
             else:
-                passing.append(lesson)
+                if self.gate_statements(lesson, scores[ident], found):
+                    passing.append(lesson)
         return passing
+
+    def gate_statements(self, lesson, scores, found):
+        """Ask for each statement, because one added clause hardly moves the whole-lesson score."""
+        quotes = [q["quote"] for q in lesson["quotes"]]
+        for statement in statements(lesson["lesson"]):
+            payload = {"title": lesson["title"], "statement": statement, "quotes": quotes}
+            score = self.gate_score("gate_added", ADDED_PROMPT, payload)
+            if score is None:
+                scores["gate_added"] = None
+                return False
+            scores["gate_added"] = min(score, scores["gate_added"] or 1.0)
+            if score < ADDED_LIMIT:
+                # The rest of the lesson passed so far, so the check may cut this statement.
+                found[lesson["id"]] = {
+                    **dict.fromkeys(CHECKS, "yes"),
+                    "supported": "no",
+                    "proof": quotes[0],
+                    "extra": statement,
+                    "reason": f"gate_added: {score:.2f} | {statement}",
+                }
+                return False
+        return True
 
     def ask_checks(self, lessons):
         """Return the usable check answers by lesson id. Ask once more for missing ones."""
@@ -1354,7 +1400,8 @@ class Miner:
             if claim:
                 found[lesson["id"]] = {**dict.fromkeys(CHECKS, "yes"), "supported": "no"}
                 found[lesson["id"]]["reason"] = " | " + claim + " | "
-        scores = {lesson["id"]: {"gate_useful": None, "gate_supported": None} for lesson in lessons}
+        steps = ("gate_useful", "gate_supported", "gate_added")
+        scores = {lesson["id"]: dict.fromkeys(steps) for lesson in lessons}
         passing = self.gate([x for x in lessons if x["id"] not in found], scores, found)
         found.update(self.ask_checks(passing))
         ids = {lesson["id"] for lesson in lessons}
@@ -1370,9 +1417,7 @@ class Miner:
             lessons[index] = trimmed
             again.append(trimmed)
         self.trimmed += len(again)
-        scores.update(
-            {lesson["id"]: {"gate_useful": None, "gate_supported": None} for lesson in again}
-        )
+        scores.update({lesson["id"]: dict.fromkeys(steps) for lesson in again})
         found.update(self.ask_checks(self.gate(again, scores, found)))
         for lesson in lessons:
             answer = found.get(lesson["id"])

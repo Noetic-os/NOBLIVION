@@ -28,6 +28,7 @@ from noblivion.learning_miner import (
     read_batches,
     read_view,
     shown,
+    statements,
     trim_lesson,
     unquoted_claim,
     validate_lesson,
@@ -432,7 +433,7 @@ def test_read_check_questions_compare():
         COMPARE_SCHEMA,
     ]
     assert fake.efforts == ["none"] * 5
-    assert len(wait) == 7
+    assert len(wait) == 8
     assert fake.requests[1][0][0]["quotes"] == [{"role": "human user", "quote": RULE}]
     assert "row-1" not in json.dumps(fake.requests)
 
@@ -443,7 +444,7 @@ def test_json_retry_and_failure():
     assert len(output["kept"]) == 1
     assert [call["outcome"] for call in output["calls"]] == [
         "invalid_json",
-        *["ok"] * 7,
+        *["ok"] * 8,
     ]
     fake = Fake("not json", "still not json")
     assert len(Miner(fake).run([source(1, RULE)])["calls"]) == 2
@@ -943,20 +944,21 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch, unfinished):
         assert harness.run(conn, sample_data, "dev", output, miner=Miner(Fake())) == result
         report = harness.report(result)["total"]
         assert report["old_seconds"] == 120
-        assert report["new_calls"] == 7
-        assert report["new_output_tokens"] == 152
+        assert report["new_calls"] == 8
+        assert report["new_output_tokens"] == 153
         assert report["new_calls_uncounted"] == 0
         timed_out = {"outcome": "timeout", "seconds": 300, "tokens": None, "output_tokens": None}
         result["units"][0]["new"]["calls"].append(timed_out)
         late = harness.report(result)["total"]
         result["units"][0]["new"]["calls"].remove(timed_out)
-        assert (late["new_output_tokens"], late["new_calls_uncounted"]) == (152 + 8192, 1)
-        assert late["output_tokens_ratio"] == 200 / (152 + 8192)
-        timed_out_gate = {**timed_out, "step": "gate_supported"}
-        result["units"][0]["new"]["calls"].append(timed_out_gate)
-        late_gate = harness.report(result)["total"]
-        result["units"][0]["new"]["calls"].remove(timed_out_gate)
-        assert (late_gate["new_output_tokens"], late_gate["new_calls_uncounted"]) == (153, 1)
+        assert (late["new_output_tokens"], late["new_calls_uncounted"]) == (153 + 8192, 1)
+        assert late["output_tokens_ratio"] == 200 / (153 + 8192)
+        for step in ("gate_supported", "gate_added"):
+            timed_out_gate = {**timed_out, "step": step}
+            result["units"][0]["new"]["calls"].append(timed_out_gate)
+            late_gate = harness.report(result)["total"]
+            result["units"][0]["new"]["calls"].remove(timed_out_gate)
+            assert (late_gate["new_output_tokens"], late_gate["new_calls_uncounted"]) == (154, 1)
         assert len(harness.label(result, 10, 4)["lessons"]) == 1
         corrupted = harness.corrupt(result)
         assert {case["kind"] for case in corrupted["cases"]} == {
@@ -1204,8 +1206,8 @@ def test_trim_and_check_again(second, kept, reason):
     requests = [p for p, schema in fake.requests if schema == CHECK_SCHEMA]
     assert len(requests) == (3 if reason == "check_missing" else 2)
     assert requests[1][0]["lesson"] == LONG_RULE
-    assert len(fake.gate_requests) == 4
-    assert json.loads(fake.gate_requests[2][1]["content"])["lesson"] == LONG_RULE
+    assert len(fake.gate_requests) == 7
+    assert json.loads(fake.gate_requests[4][1]["content"])["lesson"] == LONG_RULE
 
 
 def test_trim_never_cuts_first_sentence():
@@ -1524,6 +1526,7 @@ def test_judge_verdict(fields, reason, harness):
     assert [call["step"] for call in result["calls"]] == [
         "gate_useful",
         "gate_supported",
+        "gate_added",
         "check",
         "judge",
         "judge",
@@ -1540,10 +1543,12 @@ def test_judge_verdict(fields, reason, harness):
         "outcome": "missing",
         "gate_useful": 1.0,
         "gate_supported": 1.0,
+        "gate_added": 1.0,
     }
     assert [call["step"] for call in miner.calls] == [
         "gate_useful",
         "gate_supported",
+        "gate_added",
         "check",
         "judge",
         "judge",
@@ -1566,13 +1571,23 @@ def test_lost_or_added_negation(quote, text, words):
     assert unquoted_claim(lesson) == (f"A quote has the opposite of: {words}." if words else None)
 
 
+GATE_STEPS = ["gate_useful", "gate_supported", "gate_added"]
+
+
 @pytest.mark.parametrize(
     "gates,expected,scores,steps",
     [
-        ([{"A": 0.45}, {"A": 0.85}], "kept", (0.45, 0.85), ["gate_useful", "gate_supported"]),
-        ([{"A": 0.44}], "useful", (0.44, None), ["gate_useful"]),
-        ([{"A": 1.0}, {"B": 1.0}], "supported", (1.0, 0.0), ["gate_useful", "gate_supported"]),
-        ([ProviderError("invalid"), {}], "missing", (None, None), ["gate_useful"] * 2),
+        ([{"A": 0.45}, {"A": 0.85}, {"A": 0.5}], "kept", (0.45, 0.85, 0.5), GATE_STEPS),
+        ([{"A": 0.44}], "useful", (0.44, None, None), GATE_STEPS[:1]),
+        ([{"A": 1.0}, {"B": 1.0}], "supported", (1.0, 0.0, None), GATE_STEPS[:2]),
+        ([{"A": 1.0}, {"A": 1.0}, {"A": 0.49}], "added", (1.0, 1.0, 0.49), GATE_STEPS),
+        ([ProviderError("invalid"), {}], "missing", (None, None, None), GATE_STEPS[:1] * 2),
+        (
+            [{"A": 1.0}, {"A": 1.0}, {}, {}],
+            "missing",
+            (1.0, 1.0, None),
+            [*GATE_STEPS, "gate_added"],
+        ),
     ],
 )
 def test_one_token_gate(gates, expected, scores, steps):
@@ -1582,19 +1597,53 @@ def test_one_token_gate(gates, expected, scores, steps):
     miner = Miner(fake, before_call=lambda: waits.append(True))
     assert bool(miner.check([lesson])) == (expected == "kept")
     verdict = miner.check_results[lesson["id"]]
-    assert (verdict["gate_useful"], verdict["gate_supported"]) == scores
+    assert tuple(verdict[step] for step in GATE_STEPS) == scores
     assert [call["step"] for call in miner.calls] == steps + (
         ["check", "judge"] if expected == "kept" else []
     )
     assert len(waits) == len(miner.calls)
     assert len(fake.requests) == (2 if expected == "kept" else 0)
     if expected != "kept":
-        assert miner.rejected == {"check_" + expected: 1}
+        reason = "supported" if expected == "added" else expected
+        assert miner.rejected == {"check_" + reason: 1}
+    if expected == "added":
+        assert verdict["reason"] == f"gate_added: 0.49 | {RULE}"
     if expected in ("useful", "supported"):
         assert verdict["reason"] == f"gate_{expected}: {verdict['gate_' + expected]:.2f}"
     payload = json.loads(fake.gate_requests[0][1]["content"])
     assert list(payload) == ["title", "when", "lesson", "category", "quotes"]
     assert payload["quotes"] == [{"role": "human user", "quote": RULE}]
+
+
+def test_added_statement_is_cut():
+    lesson = {**valid_lesson(), "lesson": f"{LONG_RULE} {EXTRA}"}
+    passed = {"A": 1.0}
+    fake = Fake(yes, judge, gates=[passed] * 3 + [{"A": 0.1}] + [passed] * 3)
+    miner = Miner(fake)
+    kept = miner.check([lesson])
+    assert [item["lesson"] for item in kept] == [LONG_RULE]
+    assert miner.trimmed == 1
+    payloads = [json.loads(messages[1]["content"]) for messages in fake.gate_requests]
+    assert payloads[3] == {"title": lesson["title"], "statement": EXTRA, "quotes": [RULE]}
+    assert miner.check_results[kept[0]["id"]]["gate_added"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ["The tool stops at 1000 rows.", "It gives no warning."],
+        ["The start fails with option -K", "so use the other option."],
+        ["The first call of the day fails", "because the cache is cold."],
+        ["The tool stops at 1000 rows;", "the rest is lost."],
+        ["It fails because the cache ignores the new key."],
+        ["The tool sets the label and refuses to do so unless the tests pass."],
+        ["Run `make a; make b. Then c` in the root folder of it."],
+        ["Use version 1.2.3 of the tool, e.g. on the test host."],
+    ],
+)
+def test_statements(parts):
+    join = ", " if len(parts) == 2 and parts[1].startswith("so ") else " "
+    assert statements(join.join(parts)) == parts
 
 
 def test_gate_unsafe_request():

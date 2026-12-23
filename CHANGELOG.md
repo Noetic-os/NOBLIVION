@@ -14,6 +14,7 @@ All notable changes to NOBLIVION. The format follows
 - The offline miner corrects shifted line numbers, tests copied unsupported words against the proof, and checks a lesson once more after removal of unsupported sentences (NOBLIVION-295).
 - The offline miner checks file paths and command options against quotes and adds missing path evidence from the same source (NOBLIVION-295).
 - The offline miner extends partial line quotes to sentence boundaries within the visible source text (NOBLIVION-295).
+- The offline miner asks for each statement of a lesson whether the quotes say it, and removes an added statement or drops the lesson (NOBLIVION-295).
 - The offline miner reads at most 12,000 characters in one request, because smaller requests find more useful notes (NOBLIVION-295).
 - `tools/eval_thresholds.py` also measures the subagent rules floor on 36 made-up task texts, which are longer than prompts. The floor stays 0.68: it shows 16 of the 29 expected notes and 6 wrong ones there. This curve is a report without a gate; the gate on the prompts does not change (NOBLIVION-79).
 - A config file that is missing, empty or does not name a `recall.env` variable now gives the same prompt recall as the shipped file: the ranked index with rule rows, apply lines, re-rank, dedupe and label rows, 9000 characters and 2000 query characters. A switch that you removed from `recall.env` is on again; set it to `"0"` to turn it off (NOBLIVION-61).
