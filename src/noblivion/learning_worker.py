@@ -984,30 +984,42 @@ class OpenAICompatibleProvider:
         return 0.0
 
     def complete(
-        self, messages: list[dict], *, max_tokens: int, timeout: float, response_schema=None
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int,
+        timeout: float,
+        response_schema=None,
+        grammar=None,
+        reasoning_effort=None,
     ) -> ProviderResponse:
-        raw = self._post(
-            {
-                "model": self.model,
-                "messages": messages,
-                "temperature": 0,
-                "max_tokens": max_tokens,
-                "response_format": (
-                    {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "learning_response",
-                            "strict": True,
-                            "schema": response_schema,
-                        },
-                    }
-                    if response_schema is not None
-                    else {"type": "json_object"}
-                ),
-                "reasoning_effort": self.reasoning_effort,
-            },
-            timeout,
-        )
+        if reasoning_effort is None:
+            reasoning_effort = self.reasoning_effort
+        if reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError("invalid local reasoning effort")
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        }
+        if grammar is not None:
+            payload["structured_outputs"] = {"grammar": grammar}
+        else:
+            payload["response_format"] = (
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "learning_response",
+                        "strict": True,
+                        "schema": response_schema,
+                    },
+                }
+                if response_schema is not None
+                else {"type": "json_object"}
+            )
+        payload["reasoning_effort"] = reasoning_effort
+        raw = self._post(payload, timeout)
         try:
             choice = raw["choices"][0]
             finish = choice["finish_reason"]

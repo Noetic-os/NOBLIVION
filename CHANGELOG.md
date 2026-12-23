@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- New miner for a local model, for offline evaluation only: it writes lessons in its own words, takes exact proof from line numbers in code, checks each lesson in a separate request and compares it with the closest notes. `tools/eval_miner.py` runs it on a copy of the store. The nightly run does not use it yet (NOBLIVION-295).
+
 ## 0.1.56 - 2026-12-22
 
 - `noblivion learning prune` and the hourly prune also drop the source links and budget rows of finished consolidation and draft jobs past retention, drop the source links of done and cancelled draft jobs at once, and clear the saved progress of finished job rows that stay. The output counts these rows as `progress_cleared` (NOBLIVION-143).
