@@ -24,7 +24,8 @@ from noblivion.learning_worker import OpenAICompatibleProvider, frozen_execution
 
 DATA = Path.home() / "nob-295-data"
 METRICS = "http://127.0.0.1:11500/metrics"
-ENDPOINT = "http://127.0.0.1:11434/v1"
+# Straight to the model server: a cancelled call stops there at once.
+ENDPOINT = "http://127.0.0.1:11500/v1"
 MODEL = "qwen3.8:27b-64k"
 
 
