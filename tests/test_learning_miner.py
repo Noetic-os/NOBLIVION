@@ -20,6 +20,7 @@ from noblivion.learning_miner import (
     pack,
     prepare_rows,
     row_view,
+    unquoted_claim,
     validate_lesson,
 )
 from noblivion.learning_worker import ProviderError, ProviderResponse
@@ -320,6 +321,42 @@ def test_single_lost_distil_answer_is_not_repeated():
     assert len(fake.requests) == 2
 
 
+def test_repair_without_a_change_gets_no_second_vote():
+    fake = Fake(pick(), {"lessons": [proposal(why="")]}, refuse, rewrite(why=""))
+    assert Miner(fake).run([source(1, RULE)])["kept"] == []
+    assert len(fake.requests) == 4
+
+
+@pytest.mark.parametrize(
+    ("change", "claim"),
+    [
+        ({"lesson": "Wait 30 seconds."}, None),
+        ({"lesson": "Wait 31 seconds."}, "No quote shows the number 31 in lesson."),
+        ({"lesson": "Wait 3 seconds."}, "No quote shows the number 3 in lesson."),
+        ({"when": "A file over 1500 lines"}, None),
+        ({"title": "Ticket ABC-77 and step2 in a/9.txt"}, None),
+        ({"why": "the server is slow"}, None),
+        ({"why": "An audit requires this."}, "No quote gives the reason in why."),
+    ],
+)
+def test_code_finds_an_unquoted_number_or_reason(change, claim):
+    quote = "Wait 30s for 1,500 lines because the  server is slow."
+    lesson = {**valid_lesson(), "title": "T", "when": "", "lesson": "L", "why": "", **change}
+    lesson["quotes"] = [{**lesson["quotes"][0], "quote": quote}]
+    assert unquoted_claim(lesson) == claim
+    if claim:
+        miner = Miner(Fake())
+        assert miner.check([lesson]) == []
+        assert miner.check_results[lesson["id"]]["supported"] == "no"
+
+
+def test_unquoted_reason_is_dropped():
+    rows, _ = prepare_rows([source(1, RULE)])
+    lesson, reason = validate_lesson(proposal(why="An audit requires this."), {1: rows[0]})
+    assert reason is None
+    assert lesson["why"] == ""
+
+
 def test_missing_check_is_asked_once_more():
     assert len(Miner(Fake({"checks": []}, yes)).check([valid_lesson()])) == 1
 
@@ -551,8 +588,15 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
         assert report["new_output_tokens"] == 120
         assert len(harness.label(result, 10, 4)["lessons"]) == 1
         corrupted = harness.corrupt(result)
-        assert {case["kind"] for case in corrupted["cases"]} == {"negated_rule", "false_reason"}
+        assert {case["kind"] for case in corrupted["cases"]} == {
+            "negated_rule",
+            "false_reason",
+            "false_reason_in_lesson",
+        }
         checked = harness.check(corrupted, Miner(Fake({"checks": []})))
+        # Code finds the reason that no quote gives, without a model answer.
+        by_code = checked["by_kind"].pop("false_reason")
+        assert by_code["caught"] == 1 and by_code["missing"] == 0
         assert all(
             item["missing"] == 1 and item["caught"] == 0 for item in checked["by_kind"].values()
         )
@@ -562,6 +606,7 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
             return {"checks": [{"id": item["id"], **answer, "reason": ""} for item in payload]}
 
         checked = harness.check(corrupted, Miner(Fake(not_useful)))
+        assert checked["by_kind"].pop("false_reason")["caught"] == 1
         assert all(item["caught"] == 0 for item in checked["by_kind"].values())
     finally:
         conn.close()

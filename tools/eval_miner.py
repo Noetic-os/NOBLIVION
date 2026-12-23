@@ -280,6 +280,10 @@ def corrupt(run_data):
         changes["false_reason"] = {
             "why": (lesson["why"] + " A mandatory annual audit requires this.").strip()
         }
+        # In why, code finds a false reason. In the lesson text, only the model can.
+        changes["false_reason_in_lesson"] = {
+            "lesson": lesson["lesson"] + " A mandatory annual audit requires this."
+        }
         for kind, change in changes.items():
             cases.append(
                 {"kind": kind, "lesson": {**lesson, **change, "id": f"corrupt-{index}-{kind}"}}
