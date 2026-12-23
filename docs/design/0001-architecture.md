@@ -2386,12 +2386,14 @@ later goal, not a v0.1 gate.
   and error recall in `local` mode. All numbers below are from the ranking
   of NOBLIVION-49 (section 8.3). That ranking changed one number of
   NOBLIVION-33: the store error precision at the old floor 0.60 was 0.255.
+  The index and subagent numbers were measured again for NOBLIVION-79.
 
   | Threshold | Path it describes | Old | New | Precision old / new | Recall old / new | Prompts or error lines without a memory that still get rows, old / new |
   |---|---|---|---|---|---|---|
   | note text floor `recall.min_score` | prompt hook with the index off: `recall()`, k = 5 | 0.3 | 0.68 | 0.137 / 0.857 | 0.975 / 0.750 | 20 of 20 / 1 of 20 |
-  | index floor `NOBLIVION_RECALL_INDEX_MIN_SCORE` | prompt hook with the shipped config file: the ranked index (`_serve_index`), 30 rows, with re-rank and rule rows | none | 0.68 | 0.023 / 0.857 | 1.000 / 0.750 | 20 of 20 / 1 of 20 |
-  | subagent rules floor `subagent_rules_hook.DEFAULT_INDEX_MIN_SCORE` | subagent hook with the shipped config file: the ranked index, 8 rows, for the task texts of `tools/eval/subagent_tasks.json` (NOBLIVION-79) | 0.52 | 0.70 | 0.221 / 0.882 | 0.793 / 0.517 | 9 of 10 / 0 of 10 |
+  | index floor `NOBLIVION_RECALL_INDEX_MIN_SCORE` | prompt hook with the shipped config file: the ranked index (`_serve_index`), 30 rows, with re-rank and rule rows | none | 0.68 | 0.023 / 0.800 | 1.000 / 0.800 | 20 of 20 / 3 of 20 |
+  | subagent rules floor `subagent_rules_hook.DEFAULT_INDEX_MIN_SCORE` | subagent hook with the shipped config file: the ranked index, 8 rows (NOBLIVION-76) | 0.52 | 0.68 | 0.253 / 0.800 | 0.975 / 0.800 | 17 of 20 / 3 of 20 |
+  | the same floor, task texts | the same path for the task texts of `tools/eval/subagent_tasks.json` (NOBLIVION-79) | 0.52 | 0.68 | 0.221 / 0.727 | 0.793 / 0.552 | 9 of 10 / 0 of 10 |
   | error recall local floor `LOCAL_MIN_SCORE` | error hook in `local` mode (the default): `search()` over the memory files | 0.75 | 0.39 | 1.000 / 1.000 | 0.071 / 0.643 | 0 of 10 / 0 of 10 |
   | error recall store floor `STORE_MIN_SCORE` | error hook in `store` mode (off by default): `search()` over the store index | 0.60 | 0.70 | 0.283 / 1.000 | 0.929 / 0.857 | 3 of 10 / 0 of 10 |
   | dedup cosine `dedup.min_cosine` | `noblivion dedup`: pairs of stored vectors | 0.82 | 0.75 | 1.000 / 1.000 | 0.875 / 1.000 | not applicable |
@@ -2412,21 +2414,30 @@ later goal, not a v0.1 gate.
   the same way: the note text floor (the search answer names the model,
   section 4.2), the error recall store floor and the subagent rules floor.
   For another model each has no default. At 0.68 the index
-  shows 30 right rows and 5 wrong
-  rows, and 10 of the 40 expected rows are no longer shown. The eval runs
+  shows 32 right rows and 8 wrong
+  rows, and 8 of the 40 expected rows are no longer shown. The eval runs
   the path a third time with the variable unset and fails when the counts
   differ from the counts of the shipped floor. The label rows
   (`NOBLIVION_RECALL_LABELS`) are a separate output and are not measured.
 
   The subagent rules floor 0.52 is the reference index floor, measured
-  with another embedding model (section 13.2). A subagent's task text is
-  longer than a prompt, so NOBLIVION-79 measures this path with its own
-  list: 36 made-up task texts of 144 to 1,855 characters for the same 36
-  memories, 26 with an expected memory and 10 without one. 0.70 has the
-  best F1 (0.652): 15 right rows, 2 wrong rows, and 14 expected rows not
-  shown. The prompt floor 0.68 gives 16 right and 6 wrong rows (F1 0.627).
-  No floor reaches the precision 0.8 and the recall 0.7 of the `subagent`
-  gate on these texts, so `--check` fails for this path.
+  with another embedding model (section 13.2). On the eval prompts it lets
+  rows through for 17 of the 20 prompts without a memory. NOBLIVION-76
+  measured the subagent path the same way as the index path, and 0.68 has
+  the best F1 there too.
+
+  A subagent's task text is longer than a prompt, so NOBLIVION-79 also
+  measures this path on 36 made-up task texts of 144 to 1,855 characters
+  for the same 36 memories, 26 with an expected memory and 10 without one.
+  0.68 gives 16 right rows, 6 wrong rows and 13 expected rows not shown
+  (F1 0.627). 0.70 has the best F1 (0.652): 15 right and 2 wrong rows. The
+  floor stays 0.68, because 0.70 shows one expected row fewer and lowers
+  the recall on the prompts from 0.800 to 0.650 (8 to 3 wrong rows). So a
+  long task still loses about half of the expected rows. A lower floor
+  costs too much: at 0.60 the texts get 23 right and 50 wrong rows. No floor
+  reaches the precision 0.8 and the recall 0.7 of the `subagent` gate on
+  the task texts. That gate was set on the prompts and is read from them
+  only; `--check` prints the task text curve without a gate.
 
   The local error score is not a cosine. It is the share of the error's
   words that the memory holds, weighted by idf, so it needs no model. At

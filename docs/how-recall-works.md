@@ -335,7 +335,7 @@ need a memory folder. The line in `recall.log` has these notes:
 | `wasC` | The characters the index would have had without these settings. `chars` is the number now. |
 | `rules_only_off:...` | The switch was set and ignored: no rule rows, or no memory folder. |
 
-To undo, unset the settings. The prompt then shows what it showed before.
+To undo, set the settings to `0`. An unset setting has its default, which is on.
 
 The tool `tools/replay_prompt_rows.py` replays past prompts through the hook
 with one set of settings per run, and reports the characters and rows per
@@ -354,11 +354,16 @@ error recall floor uses no model. Each number describes one path only.
 | --- | --- | --- | --- | --- |
 | Note text (index off) | 0.68 | 0.857 | 0.750 | 1 of 20 |
 | Ranked index (shipped config file), no floor | none | 0.023 | 1.000 | 20 of 20 |
-| Ranked index (shipped config file) | 0.68 | 0.857 | 0.750 | 1 of 20 |
-| Subagent rules, old floor | 0.52 | 0.221 | 0.793 | 9 of 10 |
-| Subagent rules (shipped config file) | 0.70 | 0.882 | 0.517 | 0 of 10 |
+| Ranked index (shipped config file) | 0.68 | 0.800 | 0.800 | 3 of 20 |
+| Subagent rules, prompts, old floor | 0.52 | 0.253 | 0.975 | 17 of 20 |
+| Subagent rules, prompts (shipped config file) | 0.68 | 0.800 | 0.800 | 3 of 20 |
+| Subagent rules, task texts (shipped config file) | 0.68 | 0.727 | 0.552 | 0 of 10 |
 | Error recall, `local` mode (default) | 0.39 | 1.000 | 0.643 | 0 of 10 |
 | Error recall, `store` mode | 0.70 | 1.000 | 0.857 | 0 of 10 |
+
+A subagent gets a task text, which is longer than a prompt. For such a text
+the subagent rules hook shows only about half of the notes that fit. A lower
+floor adds more wrong notes than right ones.
 
 The set is small. It has no held-out part: each floor is chosen and
 scored on the same prompts. So these numbers are too good as a forecast

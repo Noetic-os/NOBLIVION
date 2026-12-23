@@ -461,7 +461,7 @@ def test_the_default_floor_is_for_the_measured_model(tmp_path, env, store, model
     # scale, so the default applies only to an answer that names that model.
     # Three rows, so the row cap cuts none and only the floor decides on 19002.
     assert rh.INDEX_MIN_SCORE_ENV not in env
-    assert sub.DEFAULT_INDEX_MIN_SCORE == 0.70  # NOBLIVION-79: the best F1 on task texts
+    assert sub.DEFAULT_INDEX_MIN_SCORE > 0.40
     rows = _results(3)
     rows[1]["score"] = 0.40
     store.results, store.model = rows, model

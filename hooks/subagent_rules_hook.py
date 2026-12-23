@@ -70,7 +70,7 @@ Environment:
   NOBLIVION_SUBAGENT_RULES_MODE         ``context`` (default) or ``rewrite``
   NOBLIVION_RECALL_*                    as the recall hook. The floor
                                       NOBLIVION_RECALL_INDEX_MIN_SCORE, unset,
-                                      is DEFAULT_INDEX_MIN_SCORE (0.70) for an
+                                      is DEFAULT_INDEX_MIN_SCORE (0.68) for an
                                       answer of the measured model and no floor
                                       for another model.
 """
@@ -150,11 +150,12 @@ INPUT_TEXT_KEYS = ("subagent_prompt", "task_description", "prompt")
 # Another model gets no default floor, as the prompt index does
 # (recall_hook.INDEX_MIN_SCORE_ENV). NOBLIVION_RECALL_INDEX_MIN_SCORE that is
 # set is the floor for every model.
-# Measured by tools/eval_thresholds.py on this hook's path with the 36 task
-# texts of tools/eval/subagent_tasks.json (NOBLIVION-79). 0.70 has the best F1
-# (precision 0.882, recall 0.517, no rows for the 10 texts that no memory
-# answers). The prompt index floor 0.68 gives precision 0.727, recall 0.552.
-DEFAULT_INDEX_MIN_SCORE = 0.70
+# Measured by tools/eval_thresholds.py on this hook's path. 0.68 has the best F1
+# on the eval prompts (precision 0.800, recall 0.800). On the 36 longer task
+# texts of tools/eval/subagent_tasks.json (NOBLIVION-79) it gives precision
+# 0.727 and recall 0.552. There 0.70 removes 4 of 6 wrong rows and 1 of 16 right
+# rows, but on the prompts it lowers the recall to 0.650.
+DEFAULT_INDEX_MIN_SCORE = 0.68
 
 
 class _Budget(BaseException):

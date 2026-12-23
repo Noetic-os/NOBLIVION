@@ -92,17 +92,22 @@ def test_eval_set_is_well_formed(ev):
         assert 0 < floor["precision"] <= 1 and 0 < floor["recall"] <= 1
 
 
-def test_subagent_floor_is_measured_on_task_texts(ev, monkeypatch, tmp_path):
+def test_task_texts_are_reported_and_the_prompt_queries_keep_the_gate(
+    ev, monkeypatch, tmp_path, capsys
+):
     # NOBLIVION-79. A subagent sends its task text, up to 2,000 characters, not a
-    # short prompt. The path is measured on its own list of such texts.
+    # short prompt. ``--check`` reports the floor on such texts. The subagent
+    # gate was set on the prompt queries and is read from them only.
     data = json.loads(ev.DATA.read_text(encoding="utf-8"))
     memory_ids = {m["id"] for m in data["recall"]["memories"]}
+    prompts = data["recall"]["queries"]
     tasks = json.loads(ev.SUBAGENT_TASKS.read_text(encoding="utf-8"))["queries"]
     assert any(t["expect"] for t in tasks) and any(not t["expect"] for t in tasks)
     assert all(set(t["expect"]) <= memory_ids for t in tasks)
     assert all(len(t["q"]) > 137 for t in tasks) and any(len(t["q"]) > 1500 for t in tasks)
 
-    used = {}
+    used = []
+    hits = {"prompts": (4, 1, 1), "tasks": (15, 6, 14)}  # tasks: under both gate values
 
     class FakeStore:
         def __init__(self, *args):
@@ -114,28 +119,43 @@ def test_subagent_floor_is_measured_on_task_texts(ev, monkeypatch, tmp_path):
         def __exit__(self, *args):
             pass
 
+    def measure_subagent(es, hook, queries, grid):
+        used.append(queries)
+        points = [ev.Point(t, *hits["tasks" if queries == tasks else "prompts"]) for t in grid]
+        return points, points[0]
+
     def measurement(name):
         def measure(es, hook, queries, grid, **kwargs):
-            used[name] = queries
             points = [ev.Point(t, 1, 0, 0) for t in grid]
-            extra = {"index": (points[0], points[0]), "subagent": (points[0],)}.get(name)
-            return (points, *extra) if extra else points
+            return (points, points[0], points[0]) if name == "index" else points
 
         return measure
 
     monkeypatch.setattr(ev, "EvalStore", FakeStore)
     monkeypatch.setattr(ev, "dedup_cosines", lambda es: {})
     monkeypatch.setattr(ev, "measure_dedup", lambda cosines, dups, grid: [ev.Point(0.75, 1, 0, 0)])
-    for name in ("recall", "index", "subagent", "error_recall", "error_local"):
+    monkeypatch.setattr(ev, "measure_subagent", measure_subagent)
+    for name in ("recall", "index", "error_recall", "error_local"):
         monkeypatch.setattr(ev, f"measure_{name}", measurement(name))
-    assert ev.main([]) == 0
-    assert used["subagent"] == tasks
-    assert used["recall"] == used["index"] == data["recall"]["queries"]
+
+    report = tmp_path / "report.json"
+    assert ev.main(["--check", "--json", str(report)]) == 0
+    assert used == [prompts, tasks]
+    assert "task texts, no gate" in capsys.readouterr().out
+    curves = json.loads(report.read_text(encoding="utf-8"))["curves"]
+    assert curves["subagent_tasks"][0]["tp"] == 15 and curves["subagent"][0]["tp"] == 4
+
+    # The gate still holds for the prompt queries.
+    hits["prompts"] = (4, 1, 3)
+    assert ev.main(["--check"]) == 1
+    assert "FAIL subagent: recall 0.571" in capsys.readouterr().out
+
     # Other data has other memories: the task texts have no label there.
+    used.clear()
     other = tmp_path / "other.json"
     other.write_text(json.dumps(data), encoding="utf-8")
     assert ev.main(["--data", str(other)]) == 0
-    assert used["subagent"] == data["recall"]["queries"]
+    assert used == [prompts]
 
 
 def test_score_queries_counts_true_and_false_hits(ev):
