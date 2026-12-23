@@ -24,6 +24,7 @@ from noblivion.learning_miner import (
     human_spans,
     lesson_id,
     prepare_rows,
+    proof_lines,
     read_batches,
     read_view,
     shown,
@@ -247,6 +248,67 @@ def test_every_answer_text_has_a_limit():
 def test_long_line_is_cut():
     rows, _ = prepare_rows([source(1, "x" * 7000, "tool")])
     assert [len(row.text) for row in rows] == [3000, 3000, 1000]
+
+
+@pytest.mark.parametrize(
+    "text,role,numbers,expected",
+    [
+        ("é" * 400 + " proof. Next sentence.", "user", [1], [(0, 422)]),
+        ("é" * 400 + " proof. Next sentence." + " blue" * 100, "user", [1], [(0, 422)]),
+        ("Past. " + "é" * 400 + " proof.", "user", [2], [(6, 413)]),
+        ("word " * 200, "user", [1], [(0, 799)]),
+        ("word " * 240, "user", [3], [(400, 1200)]),
+        ("é" * 400 + r" proof\nNext sentence.", "tool", [1], [(0, 406)]),
+        ("Past" + r"\n" + "é" * 400 + " proof.", "tool", [2], [(6, 413)]),
+        ("é" * 400 + " proof\nNext sentence.", "user", [1], [(0, 406)]),
+        (
+            "é" * 400 + " proof<system-reminder>Hidden</system-reminder>After.",
+            "user",
+            [1],
+            [(0, 406)],
+        ),
+        (
+            "Before.<system-reminder>Hidden</system-reminder>" + "é" * 400 + " proof.",
+            "user",
+            [3],
+            [(48, 455)],
+        ),
+        ("é" * 1200, "user", [1, 3], [(0, 1200)]),
+        ("é" * 1600, "user", [1, 4], [(0, 1600)]),
+        ("é" * 399 + ". Next sentence.", "user", [1], [(0, 415)]),
+        ("Short line.", "user", [1], [(0, 11)]),
+    ],
+)
+def test_widen_proof(text, role, numbers, expected):
+    rows, _ = prepare_rows([source(1, text, role)])
+    _, lookup = read_view(rows)
+    groups = proof_lines(numbers, lookup)
+    assert [(start, end) for _, start, end in groups] == expected
+    for row, start, end in groups:
+        quote = evidence(row, start, end)
+        assert quote["start"] == start
+        assert quote["end"] == end
+        assert quote["quote"] == text[start:end]
+
+
+def test_path_repair_widens_and_merges():
+    text = (
+        RULE
+        + " "
+        + "paint " * 130
+        + "See manuals/colors.md for setup "
+        + "paint " * 65
+        + "done. Next sentence."
+    )
+    rows, _ = prepare_rows([source(1, text, "tool")])
+    counts = Counter()
+    raw = proposal(category="fact", lesson=f"{RULE} See manuals/colors.md.")
+    lesson, reason = validate_lesson(raw, read_view(rows)[1], counts)
+    assert reason is None
+    assert unquoted_claim(lesson) is None
+    assert counts["path_quoted"] == 1
+    assert len(lesson["quotes"]) == 1
+    assert lesson["quotes"][0]["quote"] == text
 
 
 def test_non_direct_user():

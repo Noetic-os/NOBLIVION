@@ -596,6 +596,63 @@ def cited_lines(ranges, lookup):
     return sorted(numbers)
 
 
+def widen_proof(row, start, end):
+    """Complete the sentences at the edges of a cited group within its visible span."""
+    text = row.source["content"]
+    left, right = next((a, b) for a, b in row.spans if a <= start <= end <= b)
+    breaks = r"\n|\\n|\Z" if row.tool_output else r"\n|\Z"
+    line_start = left
+    for mark in re.finditer(breaks, text[left:right]):
+        line_end = left + mark.start()
+        if line_start < start < line_end or line_start < end < line_end:
+            ends = [
+                line_start + m.end()
+                for m in re.finditer(r"[.!?](?=\s|$)", text[line_start:line_end])
+            ]
+            if line_start < start < line_end:
+                boundary = max((i for i in ends if i <= start), default=line_start)
+                while boundary < start and text[boundary].isspace():
+                    boundary += 1
+                if start - boundary <= LINE_LIMIT:
+                    start = boundary
+                else:
+                    limit = start - LINE_LIMIT
+                    start = next(
+                        (i + 1 for i in range(limit - 1, start) if text[i].isspace()), limit
+                    )
+            if line_start < end < line_end:
+                # The next sentence can hold the proof too, so go as far as the limit allows.
+                limit = end + LINE_LIMIT
+                if line_end <= limit:
+                    end = line_end
+                else:
+                    end = max(
+                        (i for i in ends if end < i <= limit),
+                        default=next(
+                            (i for i in range(limit, end, -1) if text[i].isspace()), limit
+                        ),
+                    )
+        line_start = left + mark.end()
+    return row, start, end
+
+
+def merge_proof(groups):
+    """Merge touching or overlapping groups in the same visible span."""
+    merged = []
+    for row, start, end in sorted(groups, key=lambda group: (group[0].number, group[1])):
+        if merged:
+            other, a, b = merged[-1]
+            if (
+                row is other
+                and start <= b
+                and any(lo <= a <= max(b, end) <= hi for lo, hi in row.spans)
+            ):
+                merged[-1] = (row, a, max(b, end))
+                continue
+        merged.append((row, start, end))
+    return merged
+
+
 def proof_lines(numbers, lookup):
     """Merge consecutive lines within one visible source span."""
     groups = []
@@ -614,7 +671,7 @@ def proof_lines(numbers, lookup):
                 continue
         groups.append((line.row, line.start, line.end))
         previous = number
-    return groups
+    return merge_proof(widen_proof(*group) for group in groups)
 
 
 def invalid_text(fields):
@@ -776,10 +833,11 @@ def shift_lines(numbers, fields, lookup):
 
 def repair_paths(fields, quotes, lookup):
     """Add the nearest visible line that shows a missing path."""
+    repaired = False
     for key in ("title", "when", "lesson"):
         for path in _PATH.findall(fields[key]):
             if len(quotes) >= 6:
-                return
+                return repaired
             if shown(path, squeezed("\n".join(ref["quote"] for ref in quotes))):
                 continue
             cited = [
@@ -797,11 +855,34 @@ def repair_paths(fields, quotes, lookup):
                 if not distances:
                     continue
                 if squeezed(path) in squeezed(line.row.source["content"][line.start : line.end]):
-                    proof = evidence(line.row, line.start, line.end)
+                    proof = evidence(*widen_proof(line.row, line.start, line.end))
                     if proof:
                         candidates.append((min(distances), n, proof))
             if candidates:
-                quotes.append(min(candidates)[2])
+                _, n, proof = min(candidates)
+                row = lookup[n].row
+                start, end = proof["start"], proof["end"]
+                overlapping = [
+                    i
+                    for i, ref in enumerate(quotes)
+                    if ref["source_id"] == proof["source_id"]
+                    and ref["start"] <= end
+                    and start <= ref["end"]
+                    and any(
+                        a <= min(start, ref["start"]) <= max(end, ref["end"]) <= b
+                        for a, b in row.spans
+                    )
+                ]
+                if overlapping:
+                    start = min(start, *(quotes[i]["start"] for i in overlapping))
+                    end = max(end, *(quotes[i]["end"] for i in overlapping))
+                    quotes[overlapping[0]] = evidence(row, start, end)
+                    for i in reversed(overlapping[1:]):
+                        del quotes[i]
+                else:
+                    quotes.append(proof)
+                repaired = True
+    return repaired
 
 
 def validate_lesson(raw, lookup, counts=None):
@@ -880,9 +961,8 @@ def validate_lesson(raw, lookup, counts=None):
             return None, "code_proof"
     if category == "fix" and "tool output" not in roles:
         return None, "tool_proof_required"
-    original_count = len(quotes)
-    repair_paths(fields, quotes, lookup)
-    if counts is not None and len(quotes) > original_count:
+    repaired = repair_paths(fields, quotes, lookup)
+    if counts is not None and repaired:
         counts["path_quoted"] += 1
     if any(contains_injection(quote["quote"]) for quote in quotes):
         return None, "injection"
