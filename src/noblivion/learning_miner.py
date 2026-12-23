@@ -861,7 +861,7 @@ class Miner:
         rows, counts = prepare_rows(sources)
         lookup = {row.number: row for row in rows}
         spans = []
-        for part in pack((row_view(row) for row in rows), 60000):
+        for part in pack((row_view(row) for row in rows), 30000):
             episodes = self.call("pick", PICK_PROMPT, part, PICK_SCHEMA, "episodes")
             spans.extend(merge_spans(episodes, part[0]["row"], part[-1]["row"]))
         # Split very long episodes at row borders and pack smaller ones together.
