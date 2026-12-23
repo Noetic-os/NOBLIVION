@@ -196,7 +196,7 @@ def test_without_the_variable_the_shown_set_file_gets_no_row_list(tmp_path, corp
 
 def test_the_variable_without_the_rule_shape_is_ignored_and_logged(tmp_path, corpus, daemon):
     env = _env(tmp_path, corpus, **DEDUPE)
-    del env[hook.INDEX_RULE_ROWS_ENV]
+    env[hook.INDEX_RULE_ROWS_ENV] = "0"
     first, second = _serve(env), _serve(env)
     assert first == second and first.count("\n") == 12
     assert ":row_dedupe_off:no_rule_rows" in _status(tmp_path)

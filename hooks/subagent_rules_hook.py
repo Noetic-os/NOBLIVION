@@ -68,12 +68,11 @@ Environment:
   NOBLIVION_SUBAGENT_RULES_MAX_CHARS    characters of context, default 2500
   NOBLIVION_SUBAGENT_RULES_QUERY_CHARS  characters of task text sent, default 2000
   NOBLIVION_SUBAGENT_RULES_MODE         ``context`` (default) or ``rewrite``
-  NOBLIVION_RECALL_*                    as the recall hook. Unset index options
-                                      take the defaults in INDEX_DEFAULTS. The
-                                      floor NOBLIVION_RECALL_INDEX_MIN_SCORE,
-                                      unset, is DEFAULT_INDEX_MIN_SCORE (0.70)
-                                      for an answer of the measured model and
-                                      no floor for another model.
+  NOBLIVION_RECALL_*                    as the recall hook. The floor
+                                      NOBLIVION_RECALL_INDEX_MIN_SCORE, unset,
+                                      is DEFAULT_INDEX_MIN_SCORE (0.70) for an
+                                      answer of the measured model and no floor
+                                      for another model.
 """
 
 from __future__ import annotations
@@ -156,17 +155,6 @@ INPUT_TEXT_KEYS = ("subagent_prompt", "task_description", "prompt")
 # (precision 0.882, recall 0.517, no rows for the 10 texts that no memory
 # answers). The prompt index floor 0.68 gives precision 0.727, recall 0.552.
 DEFAULT_INDEX_MIN_SCORE = 0.70
-# The index options of the reference prompt hook setup. Used only for a
-# variable the hook command does not set.
-INDEX_DEFAULTS: Tuple[Tuple[str, str], ...] = (
-    (rh.INDEX_DROP_NO_RULE_ENV, "1"),
-    (rh.INDEX_ROW_DEDUPE_ENV, "1"),
-    (rh.INDEX_APPLY_ENV, "1"),
-    (rh.INDEX_HYGIENE_ENV, "1"),
-    (rh.INDEX_RERANK_ENV, "1"),
-    (rh.INDEX_RULE_ROWS_ENV, "1"),
-    (rh.SHOWN_SET_ENV, "1"),
-)
 
 
 class _Budget(BaseException):
@@ -192,12 +180,10 @@ def sub_cache(env: Mapping[str, str]) -> str:
 
 
 def index_environ(env: Mapping[str, str]) -> Dict[str, str]:
-    """The environment the recall hook's index code runs with: the caller's,
-    the live defaults for what it left unset, and this hook's own K, cap and
+    """The environment the recall hook's index code runs with: the caller's
+    (``rh.session_env`` filled in the defaults), and this hook's own K, cap and
     state folder."""
     out = dict(env)
-    for name, value in INDEX_DEFAULTS:
-        out.setdefault(name, value)
     out[rh.INDEX_ENV] = "1"
     out[rh.INDEX_K_ENV] = str(_int_env(env, K_ENV, K_DEFAULT, 1, K_MAX))
     out[rh.PROMPT_ROWS_ENV] = str(_int_env(env, ROWS_ENV, ROWS_DEFAULT, 1, K_MAX))

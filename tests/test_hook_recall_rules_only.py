@@ -219,7 +219,7 @@ def test_no_row_with_both_fields_prints_nothing(tmp_path, corpus, daemon):
 
 def test_rules_only_needs_the_rule_rows(tmp_path, corpus, daemon):
     env = _env(tmp_path, corpus, **RULES)
-    env.pop(hook.INDEX_RULE_ROWS_ENV)
+    env[hook.INDEX_RULE_ROWS_ENV] = "0"
     text = _serve(env)
     assert text.count("(id 190") == 12  # the title shape, every row
     assert ":rules_only_off:no_rule_rows" in _status(tmp_path)

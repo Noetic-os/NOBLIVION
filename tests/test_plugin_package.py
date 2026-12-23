@@ -402,10 +402,10 @@ def test_recall_env_defaults_reach_the_session_env(tmp_path):
     assert "NOBLIVION_RECALL_INDEX" not in env
 
 
-def test_without_config_the_index_stays_off(tmp_path):
+def test_without_config_the_index_is_on(tmp_path):
     hook = _recall_hook()
     env = hook.session_env({"NOBLIVION_DATA_DIR": str(tmp_path), "HOME": str(tmp_path)}, {})
-    assert "NOBLIVION_RECALL_INDEX" not in env
+    assert hook.index_mode(env) is True
 
 
 def test_the_index_floor_default_reaches_the_shipped_config_and_no_config(tmp_path):

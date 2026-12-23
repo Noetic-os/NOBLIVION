@@ -12,10 +12,8 @@ file; ``memory_labels``). No daemon call, no network.
     denies: it is context text, nothing else.
   * Prompt time: the recall hook (``recall_hook.main``, event
     ``UserPromptSubmit``) calls ``prompt_leg`` after its own output. This leg
-    is off unless ``NOBLIVION_RECALL_LABELS=1`` (the recall hook's rule: each
-    leg behind its own variable), so a recall hook run without it prints
-    what it printed before. Install: set it in the hook's environment or in
-    the ``recall.env`` block of the config file (the shipped file sets it).
+    is on by default; ``NOBLIVION_RECALL_LABELS=0`` in the hook's environment or in the
+    ``recall.env`` block of the config file turns it off.
 
 The rules:
   * A label held by more than the index cutoff (8) memories never matches
@@ -54,8 +52,8 @@ The rules:
     only logs the decision ``labels``.
   * One switch per leg, so each leg can be measured alone: the tool-time leg
     is on wherever the guard table has a label index (table version 2) and
-    ``NOBLIVION_GUARD_LABELS=0`` turns it off; the prompt leg is off unless
-    ``NOBLIVION_RECALL_LABELS=1``. A missing or broken index, or any error,
+    ``NOBLIVION_GUARD_LABELS=0`` turns it off; ``NOBLIVION_RECALL_LABELS=0``
+    turns off the prompt leg. A missing or broken index, or any error,
     gives no label rows (fail open).
 
 State: the guard hook's per-agent session state (``SessionState``) keeps
@@ -82,7 +80,7 @@ MAX_ROWS = 3  # rows per call, trigger rows included
 SESSION_CHARS = 700  # label row text per agent of a session (NOBLIVION-152: rule lines are short)
 SESSION_CHARS_ENV = "NOBLIVION_GUARD_LABEL_SESSION_CHARS"
 SWITCH_ENV = "NOBLIVION_GUARD_LABELS"  # the tool-time leg: on unless 0/off/false/no
-PROMPT_ENV = "NOBLIVION_RECALL_LABELS"  # the prompt leg: off unless set
+PROMPT_ENV = "NOBLIVION_RECALL_LABELS"  # the prompt leg
 RULES_ONLY_ENV = "NOBLIVION_RECALL_RULES_ONLY"  # NOBLIVION-121: only rows with rule and apply
 RULES_ONLY_KEY = "recall.rules_only"
 RULES_ONLY_DEFAULT = True  # equals config/config.default.json (NOBLIVION-142)
@@ -127,9 +125,8 @@ def enabled(env: Mapping[str, str]) -> bool:
 
 
 def prompt_enabled(env: Mapping[str, str]) -> bool:
-    """The prompt leg: on only when ``NOBLIVION_RECALL_LABELS`` is on
-    (1, true, yes or on)."""
-    return bool(_load("hook_config").switch(PROMPT_ENV, False, env))
+    """The prompt leg: on unless ``NOBLIVION_RECALL_LABELS`` is off."""
+    return bool(_load("hook_config").switch(PROMPT_ENV, True, env))
 
 
 def file_tools_enabled(env: Mapping[str, str]) -> bool:

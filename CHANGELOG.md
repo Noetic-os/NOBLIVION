@@ -12,6 +12,7 @@ All notable changes to NOBLIVION. The format follows
 - The offline miner corrects shifted line numbers, tests copied unsupported words against the proof, and checks a lesson once more after removal of unsupported sentences (NOBLIVION-295).
 - The offline miner reads at most 12,000 characters in one request, because smaller requests find more useful notes (NOBLIVION-295).
 - The subagent rules hook shows a note only from cosine 0.70 (was 0.68). `tools/eval_thresholds.py` now measures this floor on 36 made-up task texts and not on prompts, and 0.70 has the best F1 there: precision 0.882, recall 0.517 (NOBLIVION-79).
+- A config file that is missing, empty or does not name a `recall.env` variable now gives the same prompt recall as the shipped file: the ranked index with rule rows, apply lines, re-rank, dedupe and label rows, 9000 characters and 2000 query characters. A switch that you removed from `recall.env` is on again; set it to `"0"` to turn it off (NOBLIVION-61).
 
 ## 0.1.57 - 2026-12-23
 

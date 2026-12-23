@@ -191,13 +191,15 @@ def _results(n: int = 12) -> list[dict[str, Any]]:
 @pytest.fixture
 def env(store, tmp_path, corpus) -> dict[str, str]:
     store.results = _results()
-    return recall_helpers.hook_env(
+    out = recall_helpers.hook_env(
         tmp_path,
         HOME=str(tmp_path / "home"),
         NOBLIVION_RECALL_TIMEOUT_S="1.0",
         NOBLIVION_GUARD_TABLE=str(tmp_path / "guard_table.json"),
         NOBLIVION_MEMORY_DIR=str(corpus),
     )
+    # The subagent index runs with the default switches.
+    return {k: v for k, v in out.items() if k not in recall_helpers.INDEX_SWITCHES_OFF}
 
 
 def _pre(

@@ -252,7 +252,9 @@ def tool_schema(environ: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     at all rather than guess.
     """
     hook = _load_hook()
-    if not hook.index_rule_rows(os.environ if environ is None else environ):
+    env = os.environ if environ is None else environ
+    # Only when the environment names the switch: the longer schema costs every session.
+    if not hook.switch_on(env, hook.INDEX_RULE_ROWS_ENV):
         return TOOL_SCHEMA
     doc = copy.deepcopy(TOOL_SCHEMA)
     doc["inputSchema"]["properties"]["fetch_id"]["description"] += (

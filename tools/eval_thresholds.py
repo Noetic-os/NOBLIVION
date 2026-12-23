@@ -17,7 +17,7 @@ path that compares it with its threshold:
   to each grid value and the hook's prompt ``k``. The score is the store's
   ``scores`` entry: the cosine of the query and the memory, times the row
   weight (1.0 by default), at 4 places (``ranking.rank_pool``). It is not the
-  fused rank score. This is the path of a hook with NO config file.
+  fused rank score. This is the path of a hook with the ranked index off.
 - ranked index floor (``hooks/recall_hook.py`` ``DEFAULT_INDEX_MIN_SCORE``):
   the hook's own ``run()`` for a ``UserPromptSubmit`` event, with the shipped
   config file ``config/config.default.json`` (the ranked index with its
@@ -33,8 +33,7 @@ path that compares it with its threshold:
   ``DEFAULT_INDEX_MIN_SCORE``): the subagent hook's own ``run()`` for a
   ``SubagentStart`` event that carries a task text of
   ``tools/eval/subagent_tasks.json`` (NOBLIVION-79), with the shipped config
-  file, the hook's own index defaults (``INDEX_DEFAULTS``,
-  8 rows) and ``NOBLIVION_RECALL_INDEX_MIN_SCORE`` set to each grid value.
+  file (8 rows) and ``NOBLIVION_RECALL_INDEX_MIN_SCORE`` set to each grid value.
   Each text is the first subagent of its own session. The path is measured
   once more with the variable unset. The task texts belong to the memories of
   ``thresholds.json``: with ``--data`` or ``--mode evaluate`` this path gets
@@ -734,7 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"model {embedding.DEFAULT_MODEL}, eval set {data_path.name}, {time.monotonic() - t0:.0f} s"
     )
     titles = {
-        "recall": "prompt recall floor, note text, no config file (recall_hook DEFAULT_MIN_SCORE),"
+        "recall": "prompt recall floor, note text, index off (recall_hook DEFAULT_MIN_SCORE),"
         " store 'scores' value",
         "index": "ranked index floor, shipped config file (recall_hook DEFAULT_INDEX_MIN_SCORE),"
         " index 'score'",

@@ -416,11 +416,11 @@ def _prompt(sid="p1", text="Fix deploy/prometheus.yml on the host"):
     return json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": text})
 
 
-def test_prompt_leg_is_off_unless_switched_on(env):
+def test_prompt_leg_is_on_unless_switched_off(env):
     out = io.StringIO()
-    assert lr.prompt_leg(_prompt(), out, dict(env)) == 0
+    assert lr.prompt_leg(_prompt(), out, dict(env, NOBLIVION_RECALL_LABELS="0")) == 0
     assert out.getvalue() == ""
-    assert lr.prompt_leg(_prompt(), out, dict(env, NOBLIVION_RECALL_LABELS="1")) > 0
+    assert lr.prompt_leg(_prompt(), out, dict(env)) > 0
     assert label_ids(out.getvalue()) == ["project_host_alpha"]
 
 

@@ -20,7 +20,7 @@ the fastembed backend, indexes and embeds the files, and then measures:
   ``fetch`` call gives (``rest.fetch_answer``, cut as the hook cuts it) holds
   the answer phrase. With chunks the call names the query as ``query``;
 - the characters that the prompt hook injects per query, with the shipped
-  config file (the ranked index) and with no config file (the search entries),
+  config file (the ranked index) and with the index off (the search entries),
   as the median and the mean;
 - the index time: from the start of the store to the last vector.
 
@@ -289,17 +289,17 @@ def injected_chars(
     es: EvalStore, rh: ModuleType, queries: Sequence[Mapping[str, str]], folder: Path | None = None
 ) -> dict:
     """The characters the prompt hook prints per query: the shipped config (ranked
-    index) and no config (search entries). One session per prompt."""
+    index) and the index off (search entries). One session per prompt."""
     folder = folder or es.folders[0]
     out: dict[str, dict] = {}
-    for tag, cfg in (("shipped_config", str(SHIPPED_CONFIG)), ("no_config", None)):
+    for tag, setting in (
+        ("shipped_config", {"NOBLIVION_CONFIG": str(SHIPPED_CONFIG)}),
+        ("index_off", {"NOBLIVION_RECALL_INDEX": "0"}),
+    ):
         sizes: list[int] = []
         cache = es.tmp / f"cache-{tag}"
         for n, q in enumerate(queries):
-            extra = {"NOBLIVION_RECALL_CACHE_DIR": str(cache)}
-            if cfg:
-                extra["NOBLIVION_CONFIG"] = cfg
-            env = es.hook_env(folder, **extra)
+            env = es.hook_env(folder, NOBLIVION_RECALL_CACHE_DIR=str(cache), **setting)
             event = {
                 "hook_event_name": "UserPromptSubmit",
                 "session_id": f"eval-{tag}-{n}",

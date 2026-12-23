@@ -210,7 +210,7 @@ run `noblivion consent embeddings`. The `openrouter` backend also needs
 | `NOBLIVION_RECALL_SESSION_KEEP_DAYS` | none | `7` | Days a session file stays in the cache. |
 | `NOBLIVION_RECALL_SESSION_KEEP_MAX` | none | `200` | The most session files the cache keeps. |
 | `NOBLIVION_RECALL_CORPUS_CACHE` | none | on (switch) | Keeps the parsed memory files in `<cache folder>/corpus_cache.json`, keyed by folder, file name, modification time and size, so a prompt reads only the files that changed. Turn it off to read and tokenize every file on every prompt. |
-| `NOBLIVION_RECALL_LABELS` | none | off (switch) | Adds label rows (notes that name a file, a tool, a ticket or a service in the prompt). The shipped config file turns it on under `recall.env`. |
+| `NOBLIVION_RECALL_LABELS` | none | on (switch) | Adds label rows (notes that name a file, a tool, a ticket or a service in the prompt). |
 | `NOBLIVION_RECALL_MD_ONLY` | none | off (switch) | Makes the MCP tool return memory files only. |
 
 ### Shared roots
@@ -259,19 +259,20 @@ To turn the default off, put this in `config.json`:
 
 ### Ranked index
 
-With `NOBLIVION_RECALL_INDEX` set, the hook shows a ranked list of note
+With `NOBLIVION_RECALL_INDEX` on, the hook shows a ranked list of note
 titles instead of note text. Claude Code then opens the notes it needs
 with the MCP tool. The other settings in this table work only with the
-ranked index. All switches are off by default. The floor
+ranked index. The Default column holds for a config file that is missing or
+does not name the variable (NOBLIVION-61). The floor
 `NOBLIVION_RECALL_INDEX_MIN_SCORE` is on by default when the embedding
 model is the default model, `BAAI/bge-small-en-v1.5`.
 
 | Env var | Config key | Default | Meaning |
 | --- | --- | --- | --- |
-| `NOBLIVION_RECALL_INDEX` | none | off (switch) | Shows the ranked index. |
-| `NOBLIVION_RECALL_INDEX_K` | `recall.index_k` | `35` | How many candidates the hook asks for, 1 to 100. |
-| `NOBLIVION_RECALL_INDEX_MAX_CHARS` | none | `7600` | The most characters the index adds to the prompt, up to 10000. A larger value gives 10000, because Claude Code keeps at most 10,000 characters of one hook output. |
-| `NOBLIVION_RECALL_INDEX_QUERY_CHARS` | none | `300` | The most characters of the prompt sent as the query, up to 8000. |
+| `NOBLIVION_RECALL_INDEX` | none | on (switch) | Shows the ranked index. |
+| `NOBLIVION_RECALL_INDEX_K` | `recall.index_k` | `30` | How many candidates the hook asks for, 1 to 100. |
+| `NOBLIVION_RECALL_INDEX_MAX_CHARS` | none | `9000` | The most characters the index adds to the prompt, up to 10000. A larger value gives 10000, because Claude Code keeps at most 10,000 characters of one hook output. |
+| `NOBLIVION_RECALL_INDEX_QUERY_CHARS` | none | `2000` | The most characters of the prompt sent as the query, up to 8000. |
 | `NOBLIVION_RECALL_INDEX_MIN_SCORE` | none | `0.68` with the embedding model `BAAI/bge-small-en-v1.5`, else no floor | A cosine floor from -1 to 1. A row below it is not shown. `off`, `none`, `false` or `no` turns the floor off. A value that is not a number from -1 to 1 gives the default. The default `0.68` was measured for the embedding model `BAAI/bge-small-en-v1.5`. The store names its model in each index answer, and the hook uses the default only for that model. With another model, or with a store of an older version that names no model, the default is no floor. A value that you set applies to every model. Not used in keyword-only mode. |
 | `NOBLIVION_RECALL_SCORE_WINDOW` | `recall.score_window` | `0` (off) | A prompt row stays only when its score is at most this far under the top score of the rows that passed the floor, 0 to 2. `0` turns the window off. Off by default: on the held-out dev set and on the delivery checks, 0.04 to 0.06 lost delivery (see `docs/how-recall-works.md`). A value that is not a number in that range gives the default. The store's rank 1 also stays when it is at most 0.02 under the floor and shares an informative word with the prompt (needs `NOBLIVION_RECALL_INDEX_RERANK`). |
 | `NOBLIVION_RECALL_TASK_FILE` | `recall.task_file` | on (switch) | When the prompt is, or starts with, the path of a readable `.md` or `.txt` file under the home folder, the query is the first 2,000 characters of that file and not the path. The hook reads at most 8,000 bytes of a regular file. It keeps the prompt text as the query for a path outside the home folder (also through a link), a path that cannot be read, another extension, a file name with `credential`, `secret`, `token` or `password` in it, and a path in `.ssh`, `.gnupg`, `.aws`, `.kube` or `.docker`. The `recall.log` note `:taskfile` marks a call that used file text. |
@@ -279,15 +280,15 @@ model is the default model, `BAAI/bge-small-en-v1.5`.
 | `NOBLIVION_RECALL_OLDER_MARK` | `recall.older_mark` | on (switch) | When two shown rows are notes that share 2 or more `triggers:` items (a command or `phrase:` item that at most 3 notes hold; `glob:` and `tool:` items do not count), the newer note goes first and the older row ends with "older, a newer note exists". The newer note is the one with the later `modified:` line, else the later file time. Two notes with one time, or a note with no time, are left in the order of the store. Only the two places swap. |
 | `NOBLIVION_RECALL_SHARED_ROOT_MARGIN` | `recall.shared_root_margin` | `0.02` | How much higher than the floor a row of a shared root needs its score, 0 to 1. `0` turns the margin off. A value that is not a number in that range gives the default. Works with `recall.own_rows`. |
 | `NOBLIVION_RECALL_GUARD_ONLY_LANDING` | `recall.guard_only_landing` | on (switch) | A note for landing work (scope `tool`, and at least half of its command triggers are `git push`, `git worktree`, `git merge`, `gh pr`, a merge script or a full test suite run) is not a prompt row, unless the prompt names a landing action: merge, push, pull request, `PR`, worktree, rebase, release, deploy or the test suite. The guard shows the note at the command. A prompt that names the action keeps the row, because that task needs the lesson before the command. The `recall.log` note `:landing_dropN` counts the rows left out. |
-| `NOBLIVION_RECALL_INDEX_HYGIENE` | none | off (switch) | Asks for more candidates. Drops index files, topic files and notes with a closed status. |
-| `NOBLIVION_RECALL_INDEX_RERANK` | none | off (switch) | Re-ranks the rows: a local keyword score over the memory files, fused with the store's vector order. |
-| `NOBLIVION_RECALL_INDEX_RULE_ROWS` | none | off (switch) | Shows each row as its id, the `rule:` line of the file and its name. |
-| `NOBLIVION_RECALL_INDEX_APPLY` | none | off (switch) | Adds the `apply:` text under the top rule rows. Needs `NOBLIVION_RECALL_INDEX_RULE_ROWS`. |
+| `NOBLIVION_RECALL_INDEX_HYGIENE` | none | on (switch) | Asks for more candidates. Drops index files, topic files and notes with a closed status. |
+| `NOBLIVION_RECALL_INDEX_RERANK` | none | on (switch) | Re-ranks the rows: a local keyword score over the memory files, fused with the store's vector order. |
+| `NOBLIVION_RECALL_INDEX_RULE_ROWS` | none | on (switch) | Shows each row as its id, the `rule:` line of the file and its name. |
+| `NOBLIVION_RECALL_INDEX_APPLY` | none | on (switch) | Adds the `apply:` text under the top rule rows. Needs `NOBLIVION_RECALL_INDEX_RULE_ROWS`. |
 | `NOBLIVION_RECALL_INDEX_APPLY_ROWS` | none | `0` (no cut) | Cuts the apply tiers at this rank, so only the first rows carry apply text. The subagent hook sets `1`; the prompt hook does not set it. |
-| `NOBLIVION_RECALL_SHOWN_SET` | none | off (switch) | With apply lines: a note that the session already opened, or already saw with its apply text, keeps its row but loses the apply text. |
-| `NOBLIVION_RECALL_INDEX_ROW_DEDUPE` | none | off (switch) | Leaves out the rows that an earlier prompt of the same session already showed. |
+| `NOBLIVION_RECALL_SHOWN_SET` | none | on (switch) | With apply lines: a note that the session already opened, or already saw with its apply text, keeps its row but loses the apply text. |
+| `NOBLIVION_RECALL_INDEX_ROW_DEDUPE` | none | on (switch) | Leaves out the rows that an earlier prompt of the same session already showed. |
 | `NOBLIVION_RECALL_INDEX_CHECK_LINE` | none | off (switch) | Adds one more header line to the rule rows. |
-| `NOBLIVION_RECALL_INDEX_DROP_NO_RULE` | none | off (switch) | Leaves out a row with no rule and no summary. |
+| `NOBLIVION_RECALL_INDEX_DROP_NO_RULE` | none | on (switch) | Leaves out a row with no rule and no summary. |
 | `NOBLIVION_RECALL_RULES_ONLY` | `recall.rules_only` | on (switch) | Shows only rows whose file has both a `rule:` and an `apply:`. The rows carry the apply text (a short tier, so five rows stay near 1,500 characters), also without `NOBLIVION_RECALL_INDEX_APPLY`. Project and reference notes stay reachable with the `noblivion_recall` tool. The label rows follow the same rule, at the prompt and at the tool call. Needs the rule rows and a memory folder. See [how-recall-works.md](how-recall-works.md). |
 | `NOBLIVION_RECALL_PROMPT_ROWS` | `recall.prompt_rows` | `5` | The most rows one prompt shows, 0 to 100. `0` means no cap. |
 | `NOBLIVION_RECALL_HUB_DAYS` | `recall.hub_days` | `14` | The window, in days (up to 30), for hub rows. `0` turns it off. A note that the hook showed in more than half of the sessions of the window is a hub. A hub row goes behind the other rows. Needs at least 10 sessions in the window. The hook counts in `<cache folder>/hub-stats.json` only when this is above 0. |
@@ -310,7 +311,8 @@ sets `recall.index_k` to `30`, `recall.rules_only` to `1`, `recall.prompt_rows` 
 apply text). The built-in default of each of the three equals the shipped value (NOBLIVION-142), so
 a hook that runs with no such key in `config.json` behaves like a new install. Set a key to `0` to
 turn the setting off. Under the key `recall.env` it also sets
-these hook variables:
+these hook variables. The built-in defaults are the same (NOBLIVION-61), so to turn a switch off,
+set it to `"0"`. A switch that you only remove from `recall.env` stays on:
 
 | Variable | Value |
 | --- | --- |
@@ -374,9 +376,8 @@ measure it.
 | `NOBLIVION_SUBAGENT_RULES_QUERY_CHARS` | none | `2000` | The most characters of the task text sent as the query. |
 | `NOBLIVION_SUBAGENT_RULES_MODE` | none | `context` | `context` adds the rows to the subagent's context. `rewrite` changes the task prompt instead. |
 
-The subagent rules hook also reads the recall hook settings. When a ranked
-index setting is not set, this hook uses its own defaults: rule rows,
-apply lines, hygiene, re-ranking, row dedupe, the shown set and a cosine
+The subagent rules hook also reads the recall hook settings, with the same
+defaults for the ranked index switches. It has its own default cosine
 floor of `0.70`. Like the floor of the ranked index, the default floor
 applies only when the store answer names the embedding model
 `BAAI/bge-small-en-v1.5`. With another model there is no default floor.

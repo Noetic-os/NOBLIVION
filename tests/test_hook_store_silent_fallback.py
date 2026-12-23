@@ -29,12 +29,20 @@ from pathlib import Path
 import pytest
 
 from hookload import load_hook
-from recall_helpers import FakeStore, hook_env, index_answer, index_row, write_store_files
+from recall_helpers import (
+    INDEX_SWITCHES_OFF,
+    FakeStore,
+    hook_env,
+    index_answer,
+    index_row,
+    write_store_files,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 SHIPPED_CONFIG = ROOT / "config" / "config.default.json"
 # hook_env turns these off for tests of other rules; here the shipped defaults run.
 TEST_OVERRIDES = (
+    *INDEX_SWITCHES_OFF,
     "NOBLIVION_RECALL_RULES_ONLY",
     "NOBLIVION_RECALL_PROMPT_ROWS",
     "NOBLIVION_RECALL_HUB_DAYS",

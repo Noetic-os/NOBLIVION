@@ -137,8 +137,8 @@ def _write(
 # -- 1. off unless asked for ----------------------------------------------------------
 
 
-def test_with_no_variable_set_the_hook_asks_what_the_default_index_asks(daemon, env):
-    """The default request and the default rows, unchanged. The index floor is
+def test_with_the_steps_off_the_hook_asks_what_the_plain_index_asks(daemon, env):
+    """The plain request and the store's own rows, unchanged. The index floor is
     off in this env (``INDEX_FLOOR_OFF``); with it the hook asks for more rows."""
     daemon.index_rows = [
         _row(i, 100 + i, f"feedback_row_{i}", "a summary", 0.9 - i / 100) for i in range(1, 6)
@@ -148,17 +148,17 @@ def test_with_no_variable_set_the_hook_asks_what_the_default_index_asks(daemon, 
     assert len(daemon.requests) == 1
     qs = daemon.requests[0]["qs"]
     assert int(qs["top_k"]) == hook.INDEX_K_DEFAULT, "the default k, not a candidate depth"
-    assert len(qs["q"]) == hook.QUERY_MAX_CHARS, "the default 300-character query"
+    assert len(qs["q"]) == hook.INDEX_QUERY_CHARS_DEFAULT, "the default 2,000-character query"
     # The store's own order and the store's own rank numbers, untouched.
     assert _ranks_and_ids(text) == [(1, 101), (2, 102), (3, 103), (4, 104), (5, 105)]
 
 
-def test_p2_sends_more_of_the_prompt_and_only_when_asked(daemon, env):
+def test_p2_sends_2000_characters_of_the_prompt_unless_set(daemon, env):
     daemon.index_rows = [_row(1, 101, "feedback_row_1", "a summary", 0.9)]
     _serve(env, "y" * 5000)
-    assert len(daemon.requests[-1]["qs"]["q"]) == 300
-    _serve(dict(env, NOBLIVION_RECALL_INDEX_QUERY_CHARS="2000"), "y" * 5000)
     assert len(daemon.requests[-1]["qs"]["q"]) == 2000
+    _serve(dict(env, NOBLIVION_RECALL_INDEX_QUERY_CHARS="300"), "y" * 5000)
+    assert len(daemon.requests[-1]["qs"]["q"]) == 300
 
 
 @pytest.mark.parametrize(
@@ -167,8 +167,8 @@ def test_p2_sends_more_of_the_prompt_and_only_when_asked(daemon, env):
         ("2000", 2000),
         ("999999", hook.INDEX_QUERY_CHARS_MAX),  # bounded here, not at the store
         ("0", 1),
-        ("not-a-number", hook.QUERY_MAX_CHARS),  # never fail a prompt over a setting
-        ("", hook.QUERY_MAX_CHARS),
+        ("not-a-number", hook.INDEX_QUERY_CHARS_DEFAULT),  # never fail a prompt over a setting
+        ("", hook.INDEX_QUERY_CHARS_DEFAULT),
     ],
 )
 def test_p2_is_bounded_and_falls_back_to_the_default(value, expected):

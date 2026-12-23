@@ -309,17 +309,17 @@ def test_the_index_floor_is_on_by_default(daemon, env):
 # -- k, the cap, and the env that sets them -------------------------------------------
 
 
-def test_the_index_asks_for_35_candidates_by_default(daemon, env):
+def test_the_index_asks_for_30_candidates_by_default(daemon, env):
     daemon.index_rows = _rows(1)
     env["NOBLIVION_RECALL_INDEX"] = "1"
     run_hook(_prompt("anything"), env)
-    assert daemon.requests[-1]["qs"]["top_k"] == "35"
-    assert hook.INDEX_K_DEFAULT == 35
+    assert daemon.requests[-1]["qs"]["top_k"] == "30"
+    assert hook.INDEX_K_DEFAULT == 30
 
 
 @pytest.mark.parametrize(
     "raw,asked",
-    [("5", "5"), ("0", "1"), ("-4", "1"), ("1000", "100"), ("junk", "35"), ("", "35")],
+    [("5", "5"), ("0", "1"), ("-4", "1"), ("1000", "100"), ("junk", "30"), ("", "30")],
 )
 def test_index_k_is_bounded_and_never_fails_the_prompt(daemon, env, raw, asked):
     daemon.index_rows = _rows(1)
@@ -415,16 +415,15 @@ def test_wrapping_preserves_long_sanitized_lines(body, expected):
         assert expected in out.replace("\n", "")
 
 
-def test_the_default_cap_is_the_notes_own_budget():
-    # 35 descriptions of 177 characters is about 1,900 tokens, about 7,600
-    # characters. The constant says the same number so the two cannot drift.
-    assert hook.INDEX_OUTPUT_MAX_CHARS == 7600
+def test_the_default_cap_is_the_shipped_cap():
+    assert hook.INDEX_OUTPUT_MAX_CHARS == 9000
+    assert hook.index_cap({}) == hook.index_cap({hook.INDEX_CAP_ENV: "junk"}) == 9000
 
 
 def test_the_cap_is_clamped_to_the_hook_output_limit():
     # NOBLIVION-61: Claude Code keeps at most 10,000 characters of one hook output.
     cap = hook.INDEX_CAP_ENV
-    assert hook.index_cap({cap: "9000"}) == 9000  # the shipped config
+    assert hook.index_cap({cap: "9000"}) == 9000
     assert hook.index_cap({cap: "50000"}) == hook.INDEX_CAP_MAX == 10000
     assert hook.index_cap({cap: "0"}) == 0
 

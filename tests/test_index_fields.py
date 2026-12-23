@@ -372,9 +372,10 @@ def _run_prompt(rh, env: dict, prompt: str) -> str:
 
 def _shipped_env(tmp_path: Path, folder: Path, **extra: str) -> dict:
     shipped = Path(__file__).resolve().parent.parent / "config" / "config.default.json"
-    return hook_env(
+    env = hook_env(
         tmp_path, NOBLIVION_CONFIG=str(shipped), NOBLIVION_RECALL_MEMORY_DIR=str(folder), **extra
     )
+    return {k: v for k, v in env.items() if k not in recall_helpers.INDEX_SWITCHES_OFF}
 
 
 def _folder_with_notes(tmp_path: Path) -> Path:

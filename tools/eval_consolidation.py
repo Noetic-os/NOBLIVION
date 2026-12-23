@@ -316,6 +316,7 @@ def child(source, memory_on, corpus_path):
                 NOBLIVION_RECALL_ROOT="heldout-root",
                 NOBLIVION_RECALL_MEMORY_DIR=str(memory),
                 NOBLIVION_CONFIG=str(root / "absent-config.json"),
+                NOBLIVION_RECALL_INDEX="0",  # the score reads the note text, not index rows
                 NOBLIVION_STORE_AUTOSTART="0",
                 CLAUDE_CONFIG_DIR=str(root / "isolated-claude"),
                 NOBLIVION_RECALL_CACHE_DIR=str(root / "recall-cache"),

@@ -222,7 +222,7 @@ def test_another_sessions_set_silences_nothing(tmp_path, corpus, daemon):
 
 def test_the_set_without_apply_is_neither_read_nor_written(tmp_path, corpus, daemon):
     env = _env(tmp_path, corpus, **SHOWN)
-    del env[hook.INDEX_APPLY_ENV]
+    env[hook.INDEX_APPLY_ENV] = "0"
     _serve(env)
     assert not list((tmp_path / "cache").rglob("*" + hook.SHOWN_SET_NAME))
 

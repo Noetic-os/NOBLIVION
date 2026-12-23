@@ -143,7 +143,7 @@ def _read_json(path: str) -> Any:
 
 def _write_json(path: str, doc: Any) -> bool:
     try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        _hc(None).make_dirs(os.path.dirname(path))  # never makes a deleted data dir (NOBLIVION-28)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(doc, fh, separators=(",", ":"))

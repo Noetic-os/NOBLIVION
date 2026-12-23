@@ -111,10 +111,10 @@ Environment (config file keys in design doc section 12.3)
                                 folder Claude Code keeps for the session's
                                 project dir (``hook_config.resolve_memory_dir``),
                                 when it exists.
-  NOBLIVION_RECALL_INDEX        any non-empty value: serve a RANKED INDEX instead
-                                of hits (see "Ranked index" below)
-  NOBLIVION_RECALL_INDEX_K      candidates the index asks for, default 35, 1..100
-  NOBLIVION_RECALL_INDEX_MAX_CHARS  output cap for the index shape, default 7600,
+  NOBLIVION_RECALL_INDEX        on by default: serve a RANKED INDEX instead of
+                                hits (see "Ranked index" below)
+  NOBLIVION_RECALL_INDEX_K      candidates the index asks for, default 30, 1..100
+  NOBLIVION_RECALL_INDEX_MAX_CHARS  output cap for the index shape, default 9000,
                                     at most 10000
   NOBLIVION_RECALL_INDEX_ROW_DEDUPE  with the rule shape: a later index of one
                                 session leaves out the rows it was already shown
@@ -131,9 +131,11 @@ Environment (config file keys in design doc section 12.3)
                                 answer whose ``namespace`` names another
                                 namespace is ``fail:namespace_mismatch``.
 
-Ranked index (opt in with NOBLIVION_RECALL_INDEX)
+  The other index switches are on by default too, except the check line.
+
+Ranked index (NOBLIVION_RECALL_INDEX, on by default)
   Instead of the text of up to five memories, the hook asks
-  ``GET /api/memories/index`` for up to 35 candidates and prints one line
+  ``GET /api/memories/index`` for up to 30 candidates and prints one line
   each. The model reads the one it wants by calling the ``noblivion_recall``
   MCP tool with ``fetch_id=<n>`` (``GET /api/memories/fetch/{id}``). The index
   is NOT deduped against the session (a menu is re-ranked every turn) and no
@@ -239,22 +241,15 @@ RECALL_TOOLS = frozenset({"Bash", "Edit", "Write"})
 HEADER = "GROUNDED MEMORY (local memory store, namespace {persona}, {n} hits, {ms} ms)"
 
 # ── the ranked index (R1) ─────────────────────────────────────
-# A second, OPT-IN shape for the same hook: instead of the text of up to five
-# memories, a ranked list of many candidate titles with one line of summary
-# each, and the full text fetched on demand by id. Off unless
-# NOBLIVION_RECALL_INDEX is set, so a live install is untouched by importing this.
+# A second shape for the same hook: instead of the text of up to five memories,
+# a ranked list of many candidate titles with one line of summary each, and the
+# full text fetched on demand by id. NOBLIVION_RECALL_INDEX=0 turns it off.
 INDEX_ENV = "NOBLIVION_RECALL_INDEX"
 INDEX_K_ENV = "NOBLIVION_RECALL_INDEX_K"
 INDEX_CAP_ENV = "NOBLIVION_RECALL_INDEX_MAX_CHARS"
-INDEX_K_DEFAULT = 35  # R1 pre-registered recall@35
+INDEX_K_DEFAULT = 30
 INDEX_K_MAX = 100
-# The design note measured the corpus: a frontmatter description is 177
-# characters on average, so 35 of them cost about 1,900 tokens — roughly 7,600
-# characters. That is the note's own honest budget for this shape, and it is
-# nearly four times the 2,000-character cap of the hit shape. The experiment
-# pays it on purpose; the number is the thing being measured, so it is a
-# constant here and an env override, never a silent default.
-INDEX_OUTPUT_MAX_CHARS = 7600
+INDEX_OUTPUT_MAX_CHARS = 9000
 # The upper limit of NOBLIVION_RECALL_INDEX_MAX_CHARS (NOBLIVION-61). Claude Code
 # keeps at most 10,000 characters of one hook output; above that it shows a file
 # with a 2,000-character preview, and the index is lost.
@@ -275,8 +270,7 @@ INDEX_HEADER = (
 )
 
 # ── Phase 4 (W4): the three arm E index changes ─────────
-# One environment variable each, all off unless the variable is set, so arm D
-# and a live install produce byte-identical output without them.
+# One environment variable each, on by default (NOBLIVION-61).
 #
 #   P2  NOBLIVION_RECALL_INDEX_QUERY_CHARS  how much of the prompt reaches the query
 #   P3  NOBLIVION_RECALL_INDEX_HYGIENE      overfetch, then drop index and closed rows
@@ -295,7 +289,8 @@ INDEX_HYGIENE_ENV = "NOBLIVION_RECALL_INDEX_HYGIENE"
 INDEX_RERANK_ENV = "NOBLIVION_RECALL_INDEX_RERANK"
 MEMORY_DIR_ENV = "NOBLIVION_RECALL_MEMORY_DIR"
 # The query is a URL parameter, so its length is bounded HERE and not by the
-# store's request line. Arm E asks for 2,000 characters.
+# store's request line.
+INDEX_QUERY_CHARS_DEFAULT = 2000
 INDEX_QUERY_CHARS_MAX = 8000
 # P3 and P1h ask the store for this many candidates before either one drops or
 # re-ranks anything, so that a dropped row does not cost the list its depth and a
@@ -318,8 +313,7 @@ BM25_B = 0.75
 BM25_EPSILON = 0.25
 
 # ── Phase 4 (W6): rule-first rows, rank-as-id fetch ────
-# One variable, off unless set, so arm D and a live install render the arm D row
-# byte for byte. F1 changes the ROW, F3 changes the FETCH, and they are one
+# One variable. F1 changes the ROW, F3 changes the FETCH, and they are one
 # variable because a row that shows no rank is only safe to fetch from once the
 # fetch also accepts a rank.
 INDEX_RULE_ROWS_ENV = "NOBLIVION_RECALL_INDEX_RULE_ROWS"
@@ -387,7 +381,7 @@ LAST_INDEX_NAME = "last_index.json"
 FETCH_RANK_MAX = 40
 
 # ── Phase 4 (W8): one session shown-set (DP-6) ─────────
-# One variable, off unless set. With it, the index, the MCP fetch and arm ET's
+# One variable, on by default. With it, the index, the MCP fetch and arm ET's
 # Bash trigger leg keep one file of what the session was already given, so no
 # memory's text is injected twice:
 #   - the index drops the APPLY block of a memory that was fetched, or that
@@ -402,8 +396,7 @@ FETCH_RANK_MAX = 40
 SHOWN_SET_ENV = "NOBLIVION_RECALL_SHOWN_SET"
 
 # ── WI-17: do not repeat an index row inside one session ───────
-# One variable, off unless set, so a run without it renders byte for byte what
-# it rendered before. With it, the first index of a session is whole, and a
+# One variable, on by default. With it, the first index of a session is whole, and a
 # later index of the SAME session shows only the rows whose memory was not an
 # index row earlier in that session. The rank order of the rows that stay is
 # unchanged. A memory whose APPLY block was shown (the shown-set's "apply"
@@ -554,8 +547,7 @@ INDEX_CHECK_LINE_ENV = "NOBLIVION_RECALL_INDEX_CHECK_LINE"
 INDEX_CHECK_LINE = "Before a command that matches a shown trigger, write one line naming the rule."
 
 # ── WI-18: a row with no rule text is not shown ────────────────
-# One variable, off unless set, so a run without it renders byte for byte what
-# it rendered before.
+# One variable, on by default.
 #
 # WHY: measured 2026-09-30 on the live install, the store pool holds memories
 # the store captured itself ("Tool error on <date> in Claude Code session
@@ -627,7 +619,7 @@ PROMPT_ROWS_DEFAULT = 5
 RULES_ONLY_TIERS: Tuple[Tuple[int, int], ...] = ((1, 400), (3, 250), (5, 150))
 
 # ── Phase 4 (W7): the tiered APPLY block (F2) ──────────
-# One variable, off unless set. With it, the top rows of the rule-shaped index
+# One variable, on by default. With it, the top rows of the rule-shaped index
 # carry the file's ``apply:`` text under the row, so the "how" reaches the model
 # at prompt time with no fetch call. It needs the rule shape (F1): the block is a
 # promise the rule header makes ("Rows 1-K carry how to apply"), and arm D's
@@ -801,8 +793,7 @@ CONFIG_SETTINGS: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("NOBLIVION_RECALL_PROJECT", ("NOBLIVION_PROJECT",), "namespace"),
 )
 # Config key ``recall.env``: an object of ``NOBLIVION_RECALL_*`` env defaults
-# (the index flags, which are env-only). The installer ships the reference
-# tuning in ``config/config.default.json``. An env var that is set wins.
+# (the index flags, which are env-only). An env var that is set wins.
 CONFIG_ENV_KEY = "recall.env"
 CONFIG_ENV_NAME = re.compile(r"NOBLIVION_RECALL_[A-Z0-9_]+")
 
@@ -899,13 +890,13 @@ def session_env(environ: Mapping[str, str], payload: Mapping[str, Any]) -> Dict[
             env[name] = str(value).strip()
     defaults = cfg.get(CONFIG_ENV_KEY, None, env)
     for name, value in defaults.items() if isinstance(defaults, Mapping) else ():
+        # ``false`` and "" pass too: they turn off a switch that is on by default.
         if (
             isinstance(name, str)
             and CONFIG_ENV_NAME.fullmatch(name)
             and not (env.get(name) or "").strip()
             and isinstance(value, (int, float, str))
-            and not isinstance(value, bool)
-            and str(value).strip()
+            and value is not True
         ):
             env[name] = str(value).strip()
     cwd = payload.get("cwd") if isinstance(payload, Mapping) else None
@@ -2274,9 +2265,9 @@ def load_last_index(cache: str, session_id: Any = None) -> List[Dict[str, Any]]:
 
 def shown_set_on(environ: Optional[Mapping[str, str]] = None) -> bool:
     """DP-6. True when the index, the fetch and the trigger leg share the
-    session's shown-set. Off unless the variable is set."""
+    session's shown-set. On by default."""
     env = os.environ if environ is None else environ
-    return switch_on(env, SHOWN_SET_ENV)
+    return switch_on(env, SHOWN_SET_ENV, True)
 
 
 def shown_set_file(cache: str, session_id: Any = None) -> str:
@@ -2753,12 +2744,12 @@ def leading_hit(hits: Sequence[Hit]) -> Optional[Hit]:
 def index_mode(environ: Optional[Mapping[str, str]] = None) -> bool:
     """True when this hook should serve a ranked index instead of hits."""
     env = os.environ if environ is None else environ
-    return switch_on(env, INDEX_ENV)
+    return switch_on(env, INDEX_ENV, True)
 
 
 def index_k(environ: Optional[Mapping[str, str]] = None) -> int:
     """How many candidates the index asks for: ``NOBLIVION_RECALL_INDEX_K``,
-    default 35, bounded to 1..100. An unreadable value is the default, because
+    default 30, bounded to 1..100. An unreadable value is the default, because
     this hook never fails a prompt over a malformed setting."""
     env = os.environ if environ is None else environ
     raw = (env.get(INDEX_K_ENV) or "").strip()
@@ -2786,9 +2777,7 @@ def index_cap(environ: Optional[Mapping[str, str]] = None) -> int:
 def index_query_chars(environ: Optional[Mapping[str, str]] = None) -> int:
     """P2. How many characters of the prompt reach the index query.
 
-    Default ``QUERY_MAX_CHARS``, which is exactly what arm D and the live install
-    send, so an unset variable changes nothing. Arm E sets 2,000, because the
-    measurement in ``design-precision.md`` is that the first 300 characters of a
+    Default INDEX_QUERY_CHARS_DEFAULT, because the first 300 characters of a
     real prompt are the greeting and the setup, and the words that name the
     memory arrive later. An unreadable value is the default: this hook never
     fails a prompt over a malformed setting.
@@ -2796,44 +2785,44 @@ def index_query_chars(environ: Optional[Mapping[str, str]] = None) -> int:
     env = os.environ if environ is None else environ
     raw = (env.get(INDEX_QUERY_CHARS_ENV) or "").strip()
     if not raw:
-        return QUERY_MAX_CHARS
+        return INDEX_QUERY_CHARS_DEFAULT
     try:
         return max(1, min(int(raw), INDEX_QUERY_CHARS_MAX))
     except ValueError:
-        return QUERY_MAX_CHARS
+        return INDEX_QUERY_CHARS_DEFAULT
 
 
 def index_hygiene(environ: Optional[Mapping[str, str]] = None) -> bool:
     """P3. True when the index overfetches and then drops index and closed rows."""
     env = os.environ if environ is None else environ
-    return switch_on(env, INDEX_HYGIENE_ENV)
+    return switch_on(env, INDEX_HYGIENE_ENV, True)
 
 
 def index_rerank(environ: Optional[Mapping[str, str]] = None) -> bool:
     """P1h. True when the store's candidates are re-ranked locally."""
     env = os.environ if environ is None else environ
-    return switch_on(env, INDEX_RERANK_ENV)
+    return switch_on(env, INDEX_RERANK_ENV, True)
 
 
 def index_rule_rows(environ: Optional[Mapping[str, str]] = None) -> bool:
     """F1 with F3. True when the row leads with the memory's rule and a fetch
-    also accepts a rank. Off unless the variable is set."""
+    also accepts a rank. On by default."""
     env = os.environ if environ is None else environ
-    return switch_on(env, INDEX_RULE_ROWS_ENV)
+    return switch_on(env, INDEX_RULE_ROWS_ENV, True)
 
 
 def index_apply(environ: Optional[Mapping[str, str]] = None) -> bool:
-    """F2. True when the top rows carry their apply text (APPLY_TIERS). Off
-    unless the variable is set; honoured only together with F1."""
+    """F2. True when the top rows carry their apply text (APPLY_TIERS). On
+    by default; honoured only together with F1."""
     env = os.environ if environ is None else environ
-    return switch_on(env, INDEX_APPLY_ENV)
+    return switch_on(env, INDEX_APPLY_ENV, True)
 
 
 def index_row_dedupe(environ: Optional[Mapping[str, str]] = None) -> bool:
     """WI-17. True when a later index of a session leaves out the rows the
-    session was already shown. Off unless the variable is set."""
+    session was already shown. On by default."""
     env = os.environ if environ is None else environ
-    return switch_on(env, INDEX_ROW_DEDUPE_ENV)
+    return switch_on(env, INDEX_ROW_DEDUPE_ENV, True)
 
 
 def index_min_score(
@@ -2880,9 +2869,9 @@ def index_check_line(environ: Optional[Mapping[str, str]] = None) -> bool:
 
 def index_drop_no_rule(environ: Optional[Mapping[str, str]] = None) -> bool:
     """WI-18. True when a row with no rule text and no summary is left out of
-    the index. Off unless the variable is set; honoured only together with F1."""
+    the index. On by default; honoured only together with F1."""
     env = os.environ if environ is None else environ
-    return switch_on(env, INDEX_DROP_NO_RULE_ENV)
+    return switch_on(env, INDEX_DROP_NO_RULE_ENV, True)
 
 
 def drop_no_rule_index(lines: Sequence[IndexLine]) -> Tuple[List[IndexLine], int]:
@@ -4764,9 +4753,7 @@ def run(stdin_text: str, stdout, environ: Dict[str, str]) -> None:
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and os.path.isabs(cwd) and not _memory_dir_env(environ):
         log_memory_dir_missing(cache, event, sid, environ.get(ROOT_ENV))
-    # P2. The index path may take more of the prompt than the hit path. The hit
-    # path is untouched: index_query_chars defaults to QUERY_MAX_CHARS anyway,
-    # but the conditional says so, so no future default can leak into it.
+    # P2. The index path takes more of the prompt than the hit path.
     serving_index = index_mode(environ)
     cut = index_query_chars(environ) if serving_index else QUERY_MAX_CHARS
     if notification:
@@ -4840,8 +4827,8 @@ def run(stdin_text: str, stdout, environ: Dict[str, str]) -> None:
 def label_rows(stdin_text: str, stdout, environ: Dict[str, str]) -> None:
     """: the subject label rows of a ``UserPromptSubmit`` prompt
     (``label_rows.prompt_leg``, from this file's folder), after
-    this hook's own output. Off unless ``NOBLIVION_RECALL_LABELS`` is set, so a
-    run without it prints what it printed before. The switches come from the
+    this hook's own output. ``NOBLIVION_RECALL_LABELS`` turns them off. The
+    switches come from the
     env with the config file's ``recall.env`` defaults (``session_env``), as
     in ``run`` (NOBLIVION-55). Local only, no store call.
     Fails open: a missing module or any error adds nothing."""
@@ -4850,7 +4837,7 @@ def label_rows(stdin_text: str, stdout, environ: Dict[str, str]) -> None:
         if not isinstance(payload, dict) or payload.get("hook_event_name") != "UserPromptSubmit":
             return
         environ = session_env(environ, payload)
-        if not switch_on(environ, "NOBLIVION_RECALL_LABELS"):
+        if not switch_on(environ, "NOBLIVION_RECALL_LABELS", True):
             return
         _sibling_module("label_rows").prompt_leg(stdin_text, stdout, environ)
     except Exception:  # noqa: BLE001 - label rows fail open

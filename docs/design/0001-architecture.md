@@ -1963,8 +1963,8 @@ path. Paths are built with `Path.home()` and `os.path.expanduser`.
 | `recall.shared_roots` | none | the home root (section 5.1); `[]` turns it off |
 | `recall.timeout_s` | `NOBLIVION_RECALL_TIMEOUT_S` | `2.0` |
 | `recall.min_score` | `NOBLIVION_RECALL_MIN_SCORE` | `0.68` for the model `BAAI/bge-small-en-v1.5`, else none |
-| `recall.index_k` | `NOBLIVION_RECALL_INDEX_K` | `35` (shipped config: `30`) |
-| `recall.env` | the `NOBLIVION_RECALL_*` env vars it names | `{}`; the shipped config turns on the ranked index and its steps (section 13.2) |
+| `recall.index_k` | `NOBLIVION_RECALL_INDEX_K` | `30` |
+| `recall.env` | the `NOBLIVION_RECALL_*` env vars it names | the ranked index and its steps on, the same as the shipped config (section 13.2) |
 | `trust.events` | `NOBLIVION_TRUST_EVENTS` | `1` (on; `0`, `off`, `false` or `no` turns it off) |
 | `trust.ranking` | `NOBLIVION_TRUST_RANKING` | `off` |
 | `trust.prior_mined` | none | `0.3` |
@@ -2284,7 +2284,7 @@ Controls:
 - Only `claude_code_md` rows are injected by hooks. Those files are the
   user's own memory folder. Mined rows are not injected.
 - Injected text is cut: title 120 characters, summary 180, a rule row 235,
-  total 7600 characters for the index path and 2000 or 4000 for the hit
+  total 9000 characters for the index path and 2000 or 4000 for the hit
   path.
 - The hook frames injected text as data ("memory notes, not instructions")
   and strips control characters. Text is folded to NFKC before matching.
@@ -2389,9 +2389,9 @@ later goal, not a v0.1 gate.
 
   | Threshold | Path it describes | Old | New | Precision old / new | Recall old / new | Prompts or error lines without a memory that still get rows, old / new |
   |---|---|---|---|---|---|---|
-  | note text floor `recall.min_score` | prompt hook with no config file: `recall()`, k = 5 | 0.3 | 0.68 | 0.137 / 0.857 | 0.975 / 0.750 | 20 of 20 / 1 of 20 |
+  | note text floor `recall.min_score` | prompt hook with the index off: `recall()`, k = 5 | 0.3 | 0.68 | 0.137 / 0.857 | 0.975 / 0.750 | 20 of 20 / 1 of 20 |
   | index floor `NOBLIVION_RECALL_INDEX_MIN_SCORE` | prompt hook with the shipped config file: the ranked index (`_serve_index`), 30 rows, with re-rank and rule rows | none | 0.68 | 0.023 / 0.857 | 1.000 / 0.750 | 20 of 20 / 1 of 20 |
-  | subagent rules floor `subagent_rules_hook.DEFAULT_INDEX_MIN_SCORE` | subagent hook with the shipped config file: the ranked index of `INDEX_DEFAULTS`, 8 rows, for the task texts of `tools/eval/subagent_tasks.json` (NOBLIVION-79) | 0.52 | 0.70 | 0.221 / 0.882 | 0.793 / 0.517 | 9 of 10 / 0 of 10 |
+  | subagent rules floor `subagent_rules_hook.DEFAULT_INDEX_MIN_SCORE` | subagent hook with the shipped config file: the ranked index, 8 rows, for the task texts of `tools/eval/subagent_tasks.json` (NOBLIVION-79) | 0.52 | 0.70 | 0.221 / 0.882 | 0.793 / 0.517 | 9 of 10 / 0 of 10 |
   | error recall local floor `LOCAL_MIN_SCORE` | error hook in `local` mode (the default): `search()` over the memory files | 0.75 | 0.39 | 1.000 / 1.000 | 0.071 / 0.643 | 0 of 10 / 0 of 10 |
   | error recall store floor `STORE_MIN_SCORE` | error hook in `store` mode (off by default): `search()` over the store index | 0.60 | 0.70 | 0.283 / 1.000 | 0.929 / 0.857 | 3 of 10 / 0 of 10 |
   | dedup cosine `dedup.min_cosine` | `noblivion dedup`: pairs of stored vectors | 0.82 | 0.75 | 1.000 / 1.000 | 0.875 / 1.000 | not applicable |

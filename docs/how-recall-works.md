@@ -158,13 +158,12 @@ prompt.
 On each prompt, the recall hook sends the prompt and the root of the
 session to the store. For the note text, the prompt is cut to 300
 characters. For the ranked index, it is cut to
-`NOBLIVION_RECALL_INDEX_QUERY_CHARS` (300 by default, 2000 with the
-shipped config file). It has a total budget of 2
-seconds. It always exits with code 0, so it never blocks a prompt.
+`NOBLIVION_RECALL_INDEX_QUERY_CHARS` (2000 by default). It has a total
+budget of 2 seconds. It always exits with code 0, so it never blocks a prompt.
 
 The hook has two output shapes.
 
-### Note text (default without a config file)
+### Note text (`NOBLIVION_RECALL_INDEX` off)
 
 The hook asks for the 5 best hits. It drops a hit whose vector score is
 below `recall.min_score` (default 0.68). The default was measured for the
@@ -177,16 +176,15 @@ vector score and always passes. It prints their text under a header
 that starts with `GROUNDED MEMORY`. The output is at most 4000
 characters. A note shown earlier in the same session is not shown again.
 
-### Ranked index (shipped default config)
+### Ranked index (default)
 
-With `NOBLIVION_RECALL_INDEX` set, the hook shows up to 35 rows (30 with
-the shipped config file). It
+With `NOBLIVION_RECALL_INDEX` on, the hook shows up to 30 rows. It
 prints one short line per note: its id, its rule or its title, and a
 summary. The output is at most `NOBLIVION_RECALL_INDEX_MAX_CHARS`
-characters: 7600 by default, 9000 with the shipped config file, and never
-more than 10000. Claude Code opens the
-notes it needs with the MCP tool. The shipped config file turns this
-shape on, with rule rows, apply lines and a local re-rank. See
+characters: 9000 by default, and never more than 10000. Claude Code opens
+the notes it needs with the MCP tool. This shape is on by default, with
+rule rows, apply lines and a local re-rank, also when the config file is
+missing or empty. See
 [configuration.md](configuration.md#ranked-index).
 
 The hook drops a row whose vector score is below
@@ -354,7 +352,7 @@ error recall floor uses no model. Each number describes one path only.
 
 | Path | Floor | Precision | Recall | Prompts, task texts or error lines that fit no note and still get rows |
 | --- | --- | --- | --- | --- |
-| Note text (no config file) | 0.68 | 0.857 | 0.750 | 1 of 20 |
+| Note text (index off) | 0.68 | 0.857 | 0.750 | 1 of 20 |
 | Ranked index (shipped config file), no floor | none | 0.023 | 1.000 | 20 of 20 |
 | Ranked index (shipped config file) | 0.68 | 0.857 | 0.750 | 1 of 20 |
 | Subagent rules, old floor | 0.52 | 0.221 | 0.793 | 9 of 10 |

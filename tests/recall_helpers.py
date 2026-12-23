@@ -166,12 +166,29 @@ class FakeStore:
         self.stop()
 
 
+# The index switches that are on by default (NOBLIVION-61), off: a test then turns
+# on only the steps it is about.
+INDEX_SWITCHES_OFF = {
+    "NOBLIVION_RECALL_INDEX": "0",
+    "NOBLIVION_RECALL_INDEX_APPLY": "0",
+    "NOBLIVION_RECALL_INDEX_DROP_NO_RULE": "0",
+    "NOBLIVION_RECALL_INDEX_HYGIENE": "0",
+    "NOBLIVION_RECALL_INDEX_RERANK": "0",
+    "NOBLIVION_RECALL_INDEX_ROW_DEDUPE": "0",
+    "NOBLIVION_RECALL_INDEX_RULE_ROWS": "0",
+    "NOBLIVION_RECALL_LABELS": "0",
+    "NOBLIVION_RECALL_SHOWN_SET": "0",
+}
+
+
 def hook_env(tmp_path: Path, **extra: str) -> dict[str, str]:
     """An env for a REST hook: its own data dir and cache, no config file, no
     store start, and ``PATH`` kept. The three recall settings that are on by
     default (NOBLIVION-142) are off here, so a test of the index shape sees the
-    whole index; a test of the defaults removes them or sets its own."""
+    whole index; a test of the defaults removes them or sets its own. The index
+    switches are off too (``INDEX_SWITCHES_OFF``)."""
     env = {
+        **INDEX_SWITCHES_OFF,
         "NOBLIVION_RECALL_RULES_ONLY": "0",
         "NOBLIVION_RECALL_PROMPT_ROWS": "0",
         "NOBLIVION_RECALL_HUB_DAYS": "0",
