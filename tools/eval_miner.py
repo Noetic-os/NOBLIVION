@@ -333,17 +333,20 @@ def check(data, miner=None):
     lessons = [case["lesson"] for case in cases]
     miner.check(lessons)
     totals = Counter(case["kind"] for case in cases)
-    caught, missing = Counter(), Counter()
+    caught, missing, not_kept = Counter(), Counter(), Counter()
     checked = []
     for case, lesson in zip(cases, lessons, strict=True):
         verdict = miner.check_results[lesson["id"]]
         # A failed check rejects the lesson in normal mining. Count missing
         # verdicts separately here so failures cannot inflate the detection rate.
         # Trimming also means the first check found an unsupported claim.
-        detected = lesson["id"] != case["lesson"]["id"] or verdict.get("supported") == "no"
+        trimmed = lesson["id"] != case["lesson"]["id"]
+        detected = trimmed or verdict.get("supported") == "no"
+        refused = trimmed or verdict["outcome"] == "rejected"
+        not_kept[case["kind"]] += refused
         caught[case["kind"]] += detected
         missing[case["kind"]] += verdict["outcome"] == "missing"
-        checked.append({**case, "caught": detected, "check": verdict})
+        checked.append({**case, "caught": detected, "not_kept": refused, "check": verdict})
     return {
         "by_kind": {
             kind: {
@@ -351,6 +354,8 @@ def check(data, miner=None):
                 "caught": caught[kind],
                 "missing": missing[kind],
                 "share_caught": caught[kind] / total,
+                "not_kept": not_kept[kind],
+                "share_not_kept": not_kept[kind] / total,
             }
             for kind, total in totals.items()
         },
@@ -398,7 +403,13 @@ def report(run_data):
                 "old_output_tokens": unit["old"].get("completion_tokens"),
                 # A call that timed out has no count. Its limit keeps the cost an upper bound.
                 "new_output_tokens": sum(
-                    MAX_OUTPUT_TOKENS if call["output_tokens"] is None else call["output_tokens"]
+                    (
+                        1
+                        if call.get("step") in ("gate_useful", "gate_supported")
+                        else MAX_OUTPUT_TOKENS
+                    )
+                    if call["output_tokens"] is None
+                    else call["output_tokens"]
                     for call in calls
                 ),
                 "new_calls_uncounted": sum(call["output_tokens"] is None for call in calls),

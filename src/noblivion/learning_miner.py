@@ -18,6 +18,7 @@ from .learning_extract import (
     contains_injection,
     source_date,
 )
+from .learning_miner_gate import SUPPORTED_LIMIT, SUPPORTED_PROMPT, USEFUL_LIMIT, USEFUL_PROMPT
 from .learning_nearest import nearest_targets
 from .learning_worker import ProviderError, unsafe_request
 from .miner import HARNESS_PREFIXES, is_harness_turn
@@ -1072,6 +1073,77 @@ class Miner:
                 break
         return {}
 
+    def gate_score(self, step, prompt, lesson):
+        payload = check_payload(lesson)[0]
+        del payload["id"]
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ]
+        for _attempt in range(2):
+            metric = {
+                "step": step,
+                "seconds": 0.0,
+                "tokens": None,
+                "output_tokens": None,
+                "thinking_tokens": None,
+            }
+            if unsafe_request(messages):
+                self.calls.append({**metric, "outcome": "unsafe_request"})
+                return None
+            if self.before_call:
+                self.before_call()
+            start = time.monotonic()
+            score = None
+            try:
+                reply = self.provider.letters(
+                    messages, ("A", "B", "C"), timeout=300, reasoning_effort="none"
+                )
+                metric["tokens"] = reply.tokens
+                output = reply.output or {}
+                if reply.content:
+                    score = reply.content.get("A", 0.0)
+                metric["outcome"] = "ok" if score is not None else "invalid"
+            except ProviderError as error:
+                metric.update(outcome=error.reason, tokens=error.tokens)
+                output = error.output or {}
+            except Exception:
+                metric["outcome"] = "provider_error"
+                output = {}
+            metric.update(
+                seconds=time.monotonic() - start,
+                output_tokens=output.get("completion_tokens"),
+                thinking_tokens=output.get("reasoning_tokens"),
+            )
+            self.calls.append(metric)
+            if score is not None:
+                return score
+        return None
+
+    def gate(self, lessons, scores, found):
+        passing = []
+        for lesson in lessons:
+            ident = lesson["id"]
+            for key, prompt, limit in (
+                ("useful", USEFUL_PROMPT, USEFUL_LIMIT),
+                ("supported", SUPPORTED_PROMPT, SUPPORTED_LIMIT),
+            ):
+                step = "gate_" + key
+                score = self.gate_score(step, prompt, lesson)
+                scores[ident][step] = score
+                if score is None:
+                    break
+                if score < limit:
+                    found[ident] = {
+                        **dict.fromkeys(CHECKS, "yes"),
+                        key: "no",
+                        "reason": f"{step}: {score:.2f}",
+                    }
+                    break
+            else:
+                passing.append(lesson)
+        return passing
+
     def ask_checks(self, lessons):
         """Return the usable check answers by lesson id. Ask once more for missing ones."""
         found = {}
@@ -1148,7 +1220,9 @@ class Miner:
             if claim:
                 found[lesson["id"]] = {**dict.fromkeys(CHECKS, "yes"), "supported": "no"}
                 found[lesson["id"]]["reason"] = " | " + claim + " | "
-        found.update(self.ask_checks([x for x in lessons if x["id"] not in found]))
+        scores = {lesson["id"]: {"gate_useful": None, "gate_supported": None} for lesson in lessons}
+        passing = self.gate([x for x in lessons if x["id"] not in found], scores, found)
+        found.update(self.ask_checks(passing))
         ids = {lesson["id"] for lesson in lessons}
         again = []
         for index, lesson in enumerate(lessons):
@@ -1162,18 +1236,22 @@ class Miner:
             lessons[index] = trimmed
             again.append(trimmed)
         self.trimmed += len(again)
-        found.update(self.ask_checks(again))
+        scores.update(
+            {lesson["id"]: {"gate_useful": None, "gate_supported": None} for lesson in again}
+        )
+        found.update(self.ask_checks(self.gate(again, scores, found)))
         for lesson in lessons:
             answer = found.get(lesson["id"])
             if answer is not None and all(answer[key] == "yes" for key in CHECKS):
                 answer = self.ask_judge(lesson, answer)
             if answer is None:
-                self.check_results[lesson["id"]] = {"outcome": "missing"}
+                self.check_results[lesson["id"]] = {**scores[lesson["id"]], "outcome": "missing"}
                 self.rejected["check_missing"] += 1
                 continue
             reasons = [key for key in CHECKS if answer[key] == "no"]
             self.check_results[lesson["id"]] = {
                 **{key: answer[key] for key in CHECKS},
+                **scores[lesson["id"]],
                 "reason": answer["reason"],
                 "outcome": "rejected" if reasons else "kept",
             }

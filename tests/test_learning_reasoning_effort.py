@@ -354,3 +354,43 @@ def test_complete_grammar_and_effort_override():
     }
     assert sent[1] == {**sent[0], "reasoning_effort": "low"}
     assert local.reasoning_effort == "low"
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_letters(split):
+    local = provider()
+    raw = answer(finish="length")
+    entries = [{"token": "B", "logprob": -2}, {"token": " A", "logprob": -2}]
+    if split:
+        entries.append({"token": "A", "logprob": -2})
+    entries.append({"token": "other", "logprob": -1})
+    raw["choices"][0]["logprobs"] = {"content": [{"top_logprobs": entries}]}
+    sent = []
+    local._post = lambda payload, timeout: sent.append(payload) or raw
+    messages = [{"role": "user", "content": "x"}]
+    reply = local.letters(messages, "AB", timeout=1, reasoning_effort="none")
+    assert reply.content == pytest.approx(
+        {"A": 2 / 3, "B": 1 / 3} if split else {"A": 0.5, "B": 0.5}
+    )
+    assert reply.tokens == 150 and reply.output["completion_tokens"] == 100
+    assert sent == [
+        {
+            "model": local.model,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": 1,
+            "logprobs": True,
+            "top_logprobs": 10,
+            "reasoning_effort": "none",
+        }
+    ]
+
+
+@pytest.mark.parametrize("entries", [None, [{"token": "other", "logprob": -1}]])
+def test_letters_invalid(entries):
+    local = provider()
+    raw = answer(finish="length")
+    raw["choices"][0]["logprobs"] = {"content": [{"top_logprobs": entries}]}
+    local._post = lambda payload, timeout: raw
+    with pytest.raises(ProviderError, match="^invalid$"):
+        local.letters([], "AB", timeout=1)

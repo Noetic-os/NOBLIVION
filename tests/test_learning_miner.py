@@ -28,7 +28,7 @@ from noblivion.learning_miner import (
     unquoted_claim,
     validate_lesson,
 )
-from noblivion.learning_worker import ProviderError, ProviderResponse
+from noblivion.learning_worker import LetterResponse, ProviderError, ProviderResponse
 
 RULE = "Use the blue notebook for setup."
 TOOL = "The setup file is missing."
@@ -66,10 +66,20 @@ def valid_lesson():
 
 
 class Fake:
-    def __init__(self, *answers):
+    def __init__(self, *answers, gates=None):
         self.answers = iter(answers)
         self.requests = []
         self.efforts = []
+        self.gates = iter(gates) if gates is not None else None
+        self.gate_requests = []
+
+    def letters(self, messages, letters, *, timeout, reasoning_effort=None):
+        assert timeout == 300 and reasoning_effort == "none"
+        self.gate_requests.append(messages)
+        answer = next(self.gates) if self.gates is not None else {"A": 1.0}
+        if isinstance(answer, Exception):
+            raise answer
+        return LetterResponse(answer, 100, {"completion_tokens": 1})
 
     def complete(self, messages, *, max_tokens, timeout, grammar, reasoning_effort=None):
         schemas = (READ_SCHEMA, CHECK_SCHEMA, JUDGE_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
@@ -357,7 +367,7 @@ def test_read_check_questions_compare():
         COMPARE_SCHEMA,
     ]
     assert fake.efforts == ["none"] * 5
-    assert len(wait) == 5
+    assert len(wait) == 7
     assert fake.requests[1][0][0]["quotes"] == [{"role": "human user", "quote": RULE}]
     assert "row-1" not in json.dumps(fake.requests)
 
@@ -368,11 +378,7 @@ def test_json_retry_and_failure():
     assert len(output["kept"]) == 1
     assert [call["outcome"] for call in output["calls"]] == [
         "invalid_json",
-        "ok",
-        "ok",
-        "ok",
-        "ok",
-        "ok",
+        *["ok"] * 7,
     ]
     fake = Fake("not json", "still not json")
     assert len(Miner(fake).run([source(1, RULE)])["calls"]) == 2
@@ -872,15 +878,20 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch, unfinished):
         assert harness.run(conn, sample_data, "dev", output, miner=Miner(Fake())) == result
         report = harness.report(result)["total"]
         assert report["old_seconds"] == 120
-        assert report["new_calls"] == 5
-        assert report["new_output_tokens"] == 150
+        assert report["new_calls"] == 7
+        assert report["new_output_tokens"] == 152
         assert report["new_calls_uncounted"] == 0
         timed_out = {"outcome": "timeout", "seconds": 300, "tokens": None, "output_tokens": None}
         result["units"][0]["new"]["calls"].append(timed_out)
         late = harness.report(result)["total"]
         result["units"][0]["new"]["calls"].remove(timed_out)
-        assert (late["new_output_tokens"], late["new_calls_uncounted"]) == (150 + 8192, 1)
-        assert late["output_tokens_ratio"] == 200 / (150 + 8192)
+        assert (late["new_output_tokens"], late["new_calls_uncounted"]) == (152 + 8192, 1)
+        assert late["output_tokens_ratio"] == 200 / (152 + 8192)
+        timed_out_gate = {**timed_out, "step": "gate_supported"}
+        result["units"][0]["new"]["calls"].append(timed_out_gate)
+        late_gate = harness.report(result)["total"]
+        result["units"][0]["new"]["calls"].remove(timed_out_gate)
+        assert (late_gate["new_output_tokens"], late_gate["new_calls_uncounted"]) == (153, 1)
         assert len(harness.label(result, 10, 4)["lessons"]) == 1
         corrupted = harness.corrupt(result)
         assert {case["kind"] for case in corrupted["cases"]} == {
@@ -901,8 +912,11 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch, unfinished):
                 ]
             }
 
-        checked = harness.check(corrupted, Miner(Fake(not_useful)))
+        checked = harness.check(corrupted, Miner(Fake(not_useful, not_useful)))
         assert all(item["caught"] == 0 for item in checked["by_kind"].values())
+        assert all(
+            item["not_kept"] == item["share_not_kept"] == 1 for item in checked["by_kind"].values()
+        )
     finally:
         conn.close()
 
@@ -1125,6 +1139,8 @@ def test_trim_and_check_again(second, kept, reason):
     requests = [p for p, schema in fake.requests if schema == CHECK_SCHEMA]
     assert len(requests) == (3 if reason == "check_missing" else 2)
     assert requests[1][0]["lesson"] == LONG_RULE
+    assert len(fake.gate_requests) == 4
+    assert json.loads(fake.gate_requests[2][1]["content"])["lesson"] == LONG_RULE
 
 
 def test_trim_never_cuts_first_sentence():
@@ -1165,6 +1181,7 @@ def test_eval_trimmed_planted_error(harness):
         Miner(Fake(unsupported(EXTRA), yes, judge)),
     )
     assert result["by_kind"]["false_reason_in_lesson"]["caught"] == 1
+    assert result["by_kind"]["false_reason_in_lesson"]["not_kept"] == 1
     assert result["cases"][0]["check"]["outcome"] == "kept"
 
 
@@ -1357,7 +1374,13 @@ def test_judge_verdict(fields, reason, harness):
     assert verdict["outcome"] == ("rejected" if reason else "kept")
     assert result["rejected"] == ({"check_" + reason: 1} if reason else {})
     assert result["cases"][0]["caught"] == (reason == "supported")
-    assert [call["step"] for call in result["calls"]] == ["check", "judge", "judge"]
+    assert [call["step"] for call in result["calls"]] == [
+        "gate_useful",
+        "gate_supported",
+        "check",
+        "judge",
+        "judge",
+    ]
     assert fake.requests[0][0] == fake.requests[1][0] == fake.requests[2][0]
     if reason == "supported":
         assert f"{RULE} / {RULE}" in verdict["reason"]
@@ -1366,8 +1389,18 @@ def test_judge_verdict(fields, reason, harness):
     miner = Miner(Fake(yes, "invalid json", {"checks": []}))
     assert miner.check([lesson]) == []
     assert miner.rejected == {"check_missing": 1}
-    assert miner.check_results[lesson["id"]] == {"outcome": "missing"}
-    assert [call["step"] for call in miner.calls] == ["check", "judge", "judge"]
+    assert miner.check_results[lesson["id"]] == {
+        "outcome": "missing",
+        "gate_useful": 1.0,
+        "gate_supported": 1.0,
+    }
+    assert [call["step"] for call in miner.calls] == [
+        "gate_useful",
+        "gate_supported",
+        "check",
+        "judge",
+        "judge",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1384,3 +1417,44 @@ def test_lost_or_added_negation(quote, text, words):
     lesson = {**valid_lesson(), "lesson": text}
     lesson["quotes"][0]["quote"] = quote
     assert unquoted_claim(lesson) == (f"A quote has the opposite of: {words}." if words else None)
+
+
+@pytest.mark.parametrize(
+    "gates,expected,scores,steps",
+    [
+        ([{"A": 0.5}, {"A": 0.9}], "kept", (0.5, 0.9), ["gate_useful", "gate_supported"]),
+        ([{"A": 0.49}], "useful", (0.49, None), ["gate_useful"]),
+        ([{"A": 1.0}, {"B": 1.0}], "supported", (1.0, 0.0), ["gate_useful", "gate_supported"]),
+        ([ProviderError("invalid"), {}], "missing", (None, None), ["gate_useful"] * 2),
+    ],
+)
+def test_one_token_gate(gates, expected, scores, steps):
+    lesson = valid_lesson()
+    fake = Fake(yes, judge, gates=gates)
+    waits = []
+    miner = Miner(fake, before_call=lambda: waits.append(True))
+    assert bool(miner.check([lesson])) == (expected == "kept")
+    verdict = miner.check_results[lesson["id"]]
+    assert (verdict["gate_useful"], verdict["gate_supported"]) == scores
+    assert [call["step"] for call in miner.calls] == steps + (
+        ["check", "judge"] if expected == "kept" else []
+    )
+    assert len(waits) == len(miner.calls)
+    assert len(fake.requests) == (2 if expected == "kept" else 0)
+    if expected != "kept":
+        assert miner.rejected == {"check_" + expected: 1}
+    if expected in ("useful", "supported"):
+        assert verdict["reason"] == f"gate_{expected}: {verdict['gate_' + expected]:.2f}"
+    payload = json.loads(fake.gate_requests[0][1]["content"])
+    assert list(payload) == ["title", "when", "lesson", "category", "quotes"]
+    assert payload["quotes"] == [{"role": "human user", "quote": RULE}]
+
+
+def test_gate_unsafe_request():
+    lesson = {**valid_lesson(), "lesson": "My password is fictional-value."}
+    fake = Fake()
+    miner = Miner(fake)
+    assert miner.check([lesson]) == []
+    assert miner.rejected == {"check_missing": 1}
+    assert not fake.gate_requests
+    assert miner.calls[0]["outcome"] == "unsafe_request"

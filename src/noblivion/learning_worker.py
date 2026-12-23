@@ -807,6 +807,13 @@ class ProviderResponse:
     output: dict | None = None
 
 
+@dataclass(frozen=True)
+class LetterResponse:
+    content: dict[str, float]
+    tokens: int | None = None
+    output: dict | None = None
+
+
 # The reasoning effort values the local provider sends (NOBLIVION-261). On a
 # model whose chat template thinks before it answers, "low" keeps the thinking
 # on; only "none" turns it off.
@@ -1045,6 +1052,50 @@ class OpenAICompatibleProvider:
             return ProviderResponse(content, tokens, output)
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ProviderError("invalid") from exc
+
+    def letters(self, messages, letters, *, timeout, reasoning_effort=None) -> LetterResponse:
+        if reasoning_effort is None:
+            reasoning_effort = self.reasoning_effort
+        if reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError("invalid local reasoning effort")
+        raw = self._post(
+            {
+                "model": self.model,
+                "messages": messages,
+                "temperature": 0,
+                "max_tokens": 1,
+                "logprobs": True,
+                "top_logprobs": 10,
+                "reasoning_effort": reasoning_effort,
+            },
+            timeout,
+        )
+        tokens, output = None, None
+        try:
+            choice = raw["choices"][0]
+            usage = raw.get("usage", {})
+            tokens = usage.get("total_tokens")
+            output = output_usage(usage, choice.get("message"))
+            if tokens is not None and (type(tokens) is not int or tokens < 0):
+                raise ValueError
+            if choice["finish_reason"] not in ("stop", "length"):
+                raise ValueError
+            shares = {}
+            for entry in choice["logprobs"]["content"][0]["top_logprobs"]:
+                letter = entry["token"].strip()
+                logprob = entry["logprob"]
+                if type(logprob) not in (int, float) or not math.isfinite(logprob):
+                    raise ValueError
+                if letter in letters:
+                    shares[letter] = shares.get(letter, 0.0) + math.exp(logprob)
+            total = sum(shares.values())
+            if not 0 < total < math.inf:
+                raise ValueError
+            return LetterResponse(
+                {key: value / total for key, value in shares.items()}, tokens, output
+            )
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError):
+            raise ProviderError("invalid", tokens=tokens, output=output) from None
 
     def probe(self, *, timeout: float) -> bool:
         """True when the chat completions path answers a one-token request.
