@@ -19,7 +19,7 @@ from pathlib import Path
 
 from noblivion.learning import LearningLedger
 from noblivion.learning_extract import ValidationError, build_windows
-from noblivion.learning_miner import Miner, unsafe
+from noblivion.learning_miner import MAX_OUTPUT_TOKENS, Miner, unsafe
 from noblivion.learning_worker import OpenAICompatibleProvider, frozen_execution
 
 DATA = Path.home() / "nob-295-data"
@@ -355,7 +355,12 @@ def report(run_data):
                 "old_tokens": unit["old"]["tokens"],
                 "new_tokens": sum_known(call["tokens"] for call in calls),
                 "old_output_tokens": unit["old"]["completion_tokens"],
-                "new_output_tokens": sum_known(call["output_tokens"] for call in calls),
+                # A call that timed out has no count. Its limit keeps the cost an upper bound.
+                "new_output_tokens": sum(
+                    MAX_OUTPUT_TOKENS if call["output_tokens"] is None else call["output_tokens"]
+                    for call in calls
+                ),
+                "new_calls_uncounted": sum(call["output_tokens"] is None for call in calls),
                 "old_calls": unit["old"]["calls"],
                 "new_calls": len(calls),
                 "call_outcomes": dict(Counter(call["outcome"] for call in new["calls"])),
@@ -380,6 +385,7 @@ def report(run_data):
         "new_output_tokens",
         "old_calls",
         "new_calls",
+        "new_calls_uncounted",
         "read_lessons",
         "kept",
         "old_notes",

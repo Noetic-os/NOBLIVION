@@ -683,6 +683,13 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
         assert report["old_seconds"] == 120
         assert report["new_calls"] == 4
         assert report["new_output_tokens"] == 120
+        assert report["new_calls_uncounted"] == 0
+        timed_out = {"outcome": "timeout", "seconds": 300, "tokens": None, "output_tokens": None}
+        result["units"][0]["new"]["calls"].append(timed_out)
+        late = harness.report(result)["total"]
+        result["units"][0]["new"]["calls"].remove(timed_out)
+        assert (late["new_output_tokens"], late["new_calls_uncounted"]) == (120 + 8192, 1)
+        assert late["output_tokens_ratio"] == 200 / (120 + 8192)
         assert len(harness.label(result, 10, 4)["lessons"]) == 1
         corrupted = harness.corrupt(result)
         assert {case["kind"] for case in corrupted["cases"]} == {

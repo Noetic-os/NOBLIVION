@@ -24,6 +24,7 @@ from .redaction import contains_secret
 
 CATEGORIES = ("preference", "workflow", "decision", "fact", "fix")
 SCOPES = ("project", "general")
+MAX_OUTPUT_TOKENS = 8192
 LIMITS = {"title": 120, "when": 300, "lesson": 600, "why": 400}
 CHECKS = ("supported", "clear", "lasting", "useful")
 ACTIONS = ("add", "strengthen", "update", "conflict")
@@ -754,7 +755,7 @@ class Miner:
             try:
                 reply = self.provider.complete(
                     messages,
-                    max_tokens=8192,
+                    max_tokens=MAX_OUTPUT_TOKENS,
                     timeout=300,
                     grammar=grammar,
                     reasoning_effort=None if step == "compare" else "none",
