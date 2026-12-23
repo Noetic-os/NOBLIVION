@@ -266,7 +266,7 @@ def corrupt(run_data):
             )
             changes["other_quotes"] = {"quotes": donor["quotes"]}
         changes["negated_rule"] = {"lesson": "It is false that: " + lesson["lesson"]}
-        for field in ("lesson", "when", "why"):
+        for field in ("lesson", "when"):
             number = re.search(r"(?<!\w)\d+(?:\.\d+)?(?!\w)", lesson[field])
             if number:
                 value = number.group()
@@ -277,10 +277,6 @@ def corrupt(run_data):
                     + lesson[field][number.end() :]
                 }
                 break
-        changes["false_reason"] = {
-            "why": (lesson["why"] + " A mandatory annual audit requires this.").strip()
-        }
-        # In why, code finds a false reason. In the lesson text, only the model can.
         changes["false_reason_in_lesson"] = {
             "lesson": lesson["lesson"] + " A mandatory annual audit requires this."
         }
@@ -346,9 +342,9 @@ def report(run_data):
     for unit in run_data["units"]:
         new = unit["new"]
         calls = [call for call in new["calls"] if call["outcome"] != "unsafe_request"]
-        picked = [set(span["source_ids"]) for span in new["picked"]]
+        picked = {ident for row in new["picked"] for ident in row["source_ids"]}
         covered = sum(
-            bool(note["source_ids"]) and any(set(note["source_ids"]) <= span for span in picked)
+            bool(note["source_ids"]) and set(note["source_ids"]) <= picked
             for note in unit["old_notes"]
         )
         units.append(
@@ -363,7 +359,7 @@ def report(run_data):
                 "old_calls": unit["old"]["calls"],
                 "new_calls": len(calls),
                 "call_outcomes": dict(Counter(call["outcome"] for call in new["calls"])),
-                "distilled": new["distilled"],
+                "read_lessons": new["distilled"],
                 "rejected": new["rejected"],
                 "kept": len(new["kept"]),
                 "compare": dict(
@@ -384,7 +380,7 @@ def report(run_data):
         "new_output_tokens",
         "old_calls",
         "new_calls",
-        "distilled",
+        "read_lessons",
         "kept",
         "old_notes",
         "old_notes_covered",

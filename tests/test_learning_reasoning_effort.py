@@ -295,3 +295,62 @@ def test_a_model_change_still_fails_a_started_consolidation_job(tmp_path):
     assert result["error"] == "ValidationError" and result["permanent"]
     assert provider.sent == []
     conn.close()
+
+
+@pytest.mark.parametrize("schema", [None, {"type": "object"}])
+def test_complete_default_payload(schema):
+    local = provider()
+    sent = []
+    local._post = lambda payload, timeout: sent.append(json.dumps(payload)) or answer()
+    messages = [{"role": "user", "content": "x"}]
+    local.complete(messages, max_tokens=10, timeout=1, response_schema=schema)
+    assert sent == [
+        json.dumps(
+            {
+                "model": local.model,
+                "messages": messages,
+                "temperature": 0,
+                "max_tokens": 10,
+                "response_format": (
+                    {"type": "json_object"}
+                    if schema is None
+                    else {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "learning_response",
+                            "strict": True,
+                            "schema": schema,
+                        },
+                    }
+                ),
+                "reasoning_effort": "low",
+            }
+        )
+    ]
+
+
+def test_complete_grammar_and_effort_override():
+    local = provider()
+    sent = []
+    local._post = lambda payload, timeout: sent.append(payload) or answer()
+    messages = [{"role": "user", "content": "x"}]
+    grammar = 'root ::= "{}"'
+    local.complete(
+        messages,
+        max_tokens=10,
+        timeout=1,
+        response_schema={"type": "object"},
+        grammar=grammar,
+        reasoning_effort="none",
+    )
+    local.complete(messages, max_tokens=10, timeout=1, grammar=grammar)
+    assert sent[0] == {
+        "model": local.model,
+        "messages": messages,
+        "temperature": 0,
+        "max_tokens": 10,
+        "structured_outputs": {"grammar": grammar},
+        "reasoning_effort": "none",
+    }
+    assert sent[1] == {**sent[0], "reasoning_effort": "low"}
+    assert local.reasoning_effort == "low"
