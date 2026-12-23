@@ -24,6 +24,11 @@ from the same source rows holds at least half of its words. This is a tuning mea
 | The same with 8,000 characters for each request and typed points | 15 | 9 | 124,797 |
 | Line shift, copied unsupported words, trim | 10 | 7 | check 22,000 for 209 lessons; full run not measured yet |
 
+The read step varies between runs, so compare settings by the average of three runs or more. The read step
+alone found on average 8.4 notes with 20,000 characters for each request (five runs, 5 to 11) and 11.0
+with 12,000 (three runs, 10 to 12). A second read with other borders found 14, but its lessons take the
+full run over the cost limit.
+
 The one-pass numbers hold the read and check steps only. Questions and compare add to them.
 
 Causes of the poor first build:
@@ -38,7 +43,7 @@ Causes of the poor first build:
 One step reads, code takes the proof, one step checks. No step uses thinking.
 
 1. **Rows and lines.** Use the present rows (at most 3,000 characters). Split each row into lines of at most
-   400 characters. Pack at most 20,000 characters in one request. Give a number only to lines of a human
+   400 characters. Pack at most 12,000 characters in one request. Give a number only to lines of a human
    user row or a tool output row. Other rows are context without numbers, so the model cannot cite them.
 2. **Read, no thinking.** The answer has `points` first (1 to 20: line number and a short text), then
    `lessons` (at most 12). A lesson has `lines` (1 to 3 ranges), category, scope, title, when, lesson.

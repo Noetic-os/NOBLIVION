@@ -187,7 +187,7 @@ def test_long_output_offsets_and_batches():
     assert [row for batch in batches for row in batch] == rows
     for batch in batches:
         view, lookup = read_view(batch)
-        assert len(view) <= 20000
+        assert len(view) <= 12000
         assert min(lookup) == 1
         for line in lookup.values():
             assert line.end - line.start <= 400

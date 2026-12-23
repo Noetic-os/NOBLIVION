@@ -441,7 +441,7 @@ class Line:
 
 
 LINE_LIMIT = 400
-READ_LIMIT = 20000
+READ_LIMIT = 12000
 
 
 def row_view(row, first=1):
@@ -486,7 +486,7 @@ def read_view(rows):
 def read_batches(rows):
     """Pack whole prepared rows, including line numbers and headers in the limit.
 
-    Even a ROW_LIMIT row of newlines fits alone after numbering starts at one.
+    A row over the limit goes alone. A ROW_LIMIT row of newlines has at most 20,000 characters.
     """
     batch, size, numbered = [], 0, 0
     for row in rows:
