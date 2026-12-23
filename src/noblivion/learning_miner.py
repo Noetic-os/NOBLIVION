@@ -210,6 +210,8 @@ _TAGS += [
 # The host stores skill and command texts, summaries of older sessions and pastes as
 # user rows, cut into parts without a mark. They are long; what a person types is short.
 HUMAN_LIMIT = 2000
+# A longer tool output or assistant text becomes several rows, so that each step sees all of it.
+ROW_LIMIT = 3000
 # A number on its own. A digit inside a name, a path or a ticket key is not one.
 _NUMBER = re.compile(r"(?<![\w./:#-])\d+(?:[.:]\d+)*(?![\w/-])")
 _TAG = re.compile(
@@ -309,6 +311,18 @@ class Row:
         return "tool output" if self.tool_output else self.role
 
 
+def split_text(text):
+    """Intervals of at most ROW_LIMIT characters that cover the text, cut after a line."""
+    parts = []
+    start = 0
+    while len(text) - start > ROW_LIMIT:
+        end = text.rfind("\n", start, start + ROW_LIMIT) + 1 or start + ROW_LIMIT
+        parts.append((start, end))
+        start = end
+    parts.append((start, len(text)))
+    return parts
+
+
 def prepare_rows(sources):
     rows = []
     seen = {}
@@ -332,9 +346,14 @@ def prepare_rows(sources):
             counts["duplicate_rows"] += 1
             seen[key].aliases.append(source["id"])
             continue
-        row = Row(len(rows) + 1, {**source, "metadata": meta}, spans, [source["id"]])
+        aliases = [source["id"]]
+        parts = [spans]
+        if role != "user" and meta.get("kind") != "tool_call":
+            parts = [[part] for part in split_text(text)]
+        for part in parts:
+            row = Row(len(rows) + 1, {**source, "metadata": meta}, part, aliases)
+            rows.append(row)
         seen[key] = row
-        rows.append(row)
     # If two otherwise identical user rows disagree about direct human origin,
     # the injected copy prevents the other copy from becoming proof.
     rows = [row for row in rows if (row.role, row.source["content"]) not in blocked]
@@ -343,28 +362,25 @@ def prepare_rows(sources):
     return rows, counts
 
 
-def clip(text, limit, tail=False):
+def clip(text, limit):
     if len(text) <= limit:
         return text
-    head = (limit - 5) // (4 if tail else 2)
+    head = (limit - 5) // 2
     return text[:head] + "[...]" + text[-(limit - 5 - head) :]
 
 
 def row_view(row, full=False):
-    meta = row.source["metadata"]
-    if full:
-        content = clip(row.text, 3000 if row.tool_output else 6000, tail=row.tool_output)
-    elif row.kind == "tool_call":
-        content = (
-            clip(" ".join(str(meta.get("tool_name", "")).split()), 100)
-            + " "
-            + clip(" ".join(str(meta.get("command") or row.text).split()), 200)
-        )
-    elif row.tool_output:
-        error = meta.get("is_error") or meta.get("exit_code") not in (None, 0, "0")
-        content = clip(row.text, 600 if error else 200, tail=True)
-    else:
-        content = clip(row.text, 3000 if row.role == "user" else 1500)
+    """Every row shows all its text. Only a tool call is cut, most of all in the pick step."""
+    content = row.text
+    if row.kind == "tool_call":
+        meta = row.source["metadata"]
+        content = clip(content, 6000)
+        if not full:
+            content = (
+                clip(" ".join(str(meta.get("tool_name", "")).split()), 100)
+                + " "
+                + clip(" ".join(str(meta.get("command") or row.text).split()), 200)
+            )
     return {"row": row.number, "role": row.label, "text": content}
 
 
@@ -410,10 +426,12 @@ def evidence(row, quote):
     text = row.source["content"]
     if hashlib.sha256(text.encode()).hexdigest() != row.source.get("sha256"):
         return None
-    start = text.translate(_TYPOGRAPHY).find(quote.translate(_TYPOGRAPHY))
-    end = start + len(quote)
-    if start < 0 or not any(a <= start < end <= b for a, b in row.spans):
+    plain, wanted = text.translate(_TYPOGRAPHY), quote.translate(_TYPOGRAPHY)
+    found = [start for a, b in row.spans if (start := plain.find(wanted, a, b)) >= 0]
+    if not found:
         return None
+    start = found[0]
+    end = start + len(quote)
     return {
         "source_id": row.source["id"],
         "sha256": row.source["sha256"],

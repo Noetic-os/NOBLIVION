@@ -153,6 +153,27 @@ def test_mixed_user_row_offsets():
     assert quote["role"] == "human user"
 
 
+def test_long_output_becomes_rows_that_show_all_text():
+    lines = [f"line {n} of the setup log" for n in range(400)]
+    text = "\n".join([*lines, RULE, *lines])
+    rows, _ = prepare_rows([source(1, text, "tool"), source(2, RULE, "assistant")])
+    assert len(rows) > 3
+    assert [row.number for row in rows] == list(range(1, len(rows) + 1))
+    assert all(len(row.text) <= 3000 for row in rows)
+    assert "".join(row.text for row in rows[:-1]) == text
+    assert all(row_view(row)["text"] == row.text for row in rows)
+    # The rule and a repeated line are proof only in the row that shows them.
+    assert len([row for row in rows[:-1] if evidence(row, RULE)]) == 1
+    last = evidence(rows[-2], lines[-1])
+    assert last["start"] == len(text) - len(lines[-1])
+    assert text[last["start"] : last["end"]] == lines[-1]
+
+
+def test_long_line_is_cut():
+    rows, _ = prepare_rows([source(1, "x" * 7000, "tool")])
+    assert [len(row.text) for row in rows] == [3000, 3000, 1000]
+
+
 def test_non_direct_user():
     rows, counts = prepare_rows([source(1, RULE, direct_user=False)])
     assert rows == []
