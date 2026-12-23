@@ -129,10 +129,19 @@ def _array(items, maximum=None, minimum=None):
     return result
 
 
-TEXT = {"type": "string"}
+def _text(limit):
+    return {"type": "string", "maxLength": limit}
+
+
+# Without a limit the model can repeat itself in one field until the answer is lost.
+# One character over a lesson limit, so that a cut text is refused and not kept.
+FIELDS = {key: _text(limit + 1) for key, limit in LIMITS.items()}
+QUESTIONS = _array(_text(301), 3, 2)
+IDENT = _text(40)
+REASON = _text(300)
 NUMBER = {"type": "integer"}
 PICK_SCHEMA = _schema_object(
-    {"episodes": _array(_schema_object({"first": NUMBER, "last": NUMBER, "topic": TEXT}), 10)}
+    {"episodes": _array(_schema_object({"first": NUMBER, "last": NUMBER, "topic": _text(100)}), 10)}
 )
 DISTIL_SCHEMA = _schema_object(
     {
@@ -142,9 +151,9 @@ DISTIL_SCHEMA = _schema_object(
                     "episode": NUMBER,
                     "category": _enum(CATEGORIES),
                     "scope": _enum(SCOPES),
-                    **dict.fromkeys(LIMITS, TEXT),
-                    "questions": _array(TEXT, 3, 2),
-                    "quotes": _array(_schema_object({"row": NUMBER, "quote": TEXT}), 6, 1),
+                    **FIELDS,
+                    "questions": QUESTIONS,
+                    "quotes": _array(_schema_object({"row": NUMBER, "quote": _text(400)}), 6, 1),
                 }
             )
         )
@@ -155,9 +164,9 @@ CHECK_SCHEMA = _schema_object(
         "checks": _array(
             _schema_object(
                 {
-                    "id": TEXT,
+                    "id": IDENT,
                     **dict.fromkeys(CHECKS, _enum(("yes", "no"))),
-                    "reason": TEXT,
+                    "reason": REASON,
                 }
             ),
             6,
@@ -167,9 +176,7 @@ CHECK_SCHEMA = _schema_object(
 REPAIR_SCHEMA = _schema_object(
     {
         "lessons": _array(
-            _schema_object(
-                {"id": TEXT, **dict.fromkeys(LIMITS, TEXT), "questions": _array(TEXT, 3, 2)}
-            ),
+            _schema_object({"id": IDENT, **FIELDS, "questions": QUESTIONS}),
             6,
         )
     }
@@ -179,10 +186,10 @@ COMPARE_SCHEMA = _schema_object(
         "decisions": _array(
             _schema_object(
                 {
-                    "id": TEXT,
+                    "id": IDENT,
                     "action": _enum(ACTIONS),
-                    "note": TEXT,
-                    "reason": TEXT,
+                    "note": IDENT,
+                    "reason": REASON,
                 }
             )
         )

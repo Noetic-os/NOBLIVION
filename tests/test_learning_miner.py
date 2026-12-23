@@ -14,6 +14,7 @@ from noblivion.learning_miner import (
     COMPARE_SCHEMA,
     DISTIL_SCHEMA,
     PICK_SCHEMA,
+    REPAIR_SCHEMA,
     Miner,
     evidence,
     merge_spans,
@@ -167,6 +168,18 @@ def test_long_output_becomes_rows_that_show_all_text():
     last = evidence(rows[-2], lines[-1])
     assert last["start"] == len(text) - len(lines[-1])
     assert text[last["start"] : last["end"]] == lines[-1]
+
+
+def test_every_answer_text_has_a_limit():
+    def texts(schema):
+        if schema["type"] == "string" and "enum" not in schema:
+            yield schema
+        for part in [*schema.get("properties", {}).values(), schema.get("items")]:
+            if part:
+                yield from texts(part)
+
+    schemas = (PICK_SCHEMA, DISTIL_SCHEMA, CHECK_SCHEMA, REPAIR_SCHEMA, COMPARE_SCHEMA)
+    assert all(text["maxLength"] <= 601 for schema in schemas for text in texts(schema))
 
 
 def test_long_line_is_cut():
