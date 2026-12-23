@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- The offline miner corrects shifted line numbers, tests copied unsupported words against the proof, and checks a lesson once more after removal of unsupported sentences (NOBLIVION-295).
+
 ## 0.1.57 - 2026-12-23
 
 - New miner for a local model, for offline evaluation only: it writes lessons in its own words, takes exact proof from line numbers in code, checks each lesson in a separate request and compares it with the closest notes. `tools/eval_miner.py` runs it on a copy of the store. The nightly run does not use it yet (NOBLIVION-295).

@@ -111,9 +111,9 @@ def yes(payload, schema):
                 "clear": "yes",
                 "lasting": "yes",
                 "useful": "yes",
-                "weakest": "Setup rule",
+                "extra": "",
                 "proof": RULE,
-                "doubt": "",
+                "need": "",
             }
             for lesson in payload
         ]
@@ -318,7 +318,7 @@ def test_read_check_questions_compare():
     assert lesson["id"] == lesson_id({k: v for k, v in lesson.items() if k != "id"})
     assert lesson["why"] == ""
     assert list(output["compare"].values()) == [{"action": "add"}]
-    assert output["checks"][lesson["id"]]["reason"] == f"Setup rule | {RULE} | "
+    assert output["checks"][lesson["id"]]["reason"] == f"{RULE} |  | "
     assert output["picked"] == [{"first": 1, "last": 1, "source_ids": ["row-1"]}]
     assert [schema for _, schema in fake.requests] == [
         READ_SCHEMA,
@@ -429,10 +429,10 @@ def test_code_finds_an_unquoted_number(change, claim):
 def test_check_schema_order_and_missing_answer():
     assert list(CHECK_SCHEMA["properties"]["checks"]["items"]["properties"]) == [
         "id",
-        "weakest",
         "proof",
+        "extra",
         "supported",
-        "doubt",
+        "need",
         "clear",
         "lasting",
         "useful",
@@ -705,7 +705,7 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
             answer = {"supported": "yes", "clear": "yes", "lasting": "yes", "useful": "no"}
             return {
                 "checks": [
-                    {"id": item["id"], **answer, "weakest": "", "proof": "", "doubt": ""}
+                    {"id": item["id"], **answer, "extra": "", "proof": "", "need": ""}
                     for item in payload
                 ]
             }
@@ -850,3 +850,114 @@ def test_secret_in_malformed_lesson_is_withheld():
     raw = "My password is fictional-value."
     output = Miner(Fake(read(raw))).run([source(1, RULE)])
     assert output["dropped"] == [{"reason": "invalid_lesson", "lesson": None}]
+
+
+def test_shift_inner_listing():
+    output = Miner(Fake(read(proposal()), yes, questions, add)).run(
+        [source(1, f"Unrelated heading\n1| {RULE}")]
+    )
+    assert output["shifted"] == 1
+    assert output["kept"][0]["quotes"][0]["quote"] == f"1| {RULE}"
+
+
+def test_shift_keeps_matching_line():
+    output = Miner(Fake(read(proposal()), yes, questions, add)).run(
+        [source(1, f"{RULE}\n1| {RULE}")]
+    )
+    assert output["shifted"] == 0
+    assert output["kept"][0]["quotes"][0]["quote"] == RULE
+
+
+def test_shift_requires_human_proof():
+    rows, _ = prepare_rows([source(1, "Unrelated heading"), source(2, RULE, "tool")])
+    assert validate_lesson(proposal(), read_view(rows)[1]) == (None, "human_proof_required")
+
+
+def unsupported(extra):
+    def reply(payload, schema):
+        result = yes(payload, schema)
+        for answer in result["checks"]:
+            answer.update(supported="no", extra=extra)
+        return result
+
+    return reply
+
+
+@pytest.mark.parametrize(
+    "extra,kept", [("BLUE notebook for setup", True), ("red notebook for setup", False)]
+)
+def test_extra_in_quote(extra, kept):
+    miner = Miner(Fake(unsupported(extra)))
+    assert bool(miner.check([valid_lesson()])) == kept
+    assert miner.check_results["lesson-1"]["supported"] == ("yes" if kept else "no")
+
+
+LONG_RULE = "Use the blue notebook for setup on each new project."
+EXTRA = "The annual audit requires this."
+
+
+@pytest.mark.parametrize(
+    "second,kept,reason",
+    [
+        (yes, True, None),
+        (unsupported("blue notebook is wrong"), False, "check_supported"),
+        ({"checks": []}, False, "check_missing"),
+        (ProviderError("timeout"), False, "check_missing"),
+    ],
+)
+def test_trim_and_check_again(second, kept, reason):
+    replies = [second, second] if reason == "check_missing" else [second]
+    fake = Fake(
+        read(proposal(lesson=f"{LONG_RULE} {EXTRA}")), unsupported(EXTRA), *replies, questions, add
+    )
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == 1
+    assert len(output["kept"]) == int(kept)
+    assert len(output["dropped"]) == int(not kept)
+    final = output["kept"][0] if kept else output["dropped"][0]["lesson"]
+    assert final["lesson"] == LONG_RULE
+    assert final["id"] == lesson_id({k: v for k, v in final.items() if k != "id"})
+    assert list(output["checks"]) == [final["id"]]
+    assert output["rejected"] == ({reason: 1} if reason else {})
+    requests = [p for p, schema in fake.requests if schema == CHECK_SCHEMA]
+    assert len(requests) == (3 if reason == "check_missing" else 2)
+    assert requests[1][0]["lesson"] == LONG_RULE
+
+
+def test_trim_never_cuts_first_sentence():
+    fake = Fake(read(proposal(lesson=f"{EXTRA} {LONG_RULE}")), unsupported(EXTRA))
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == 0
+    assert not output["kept"]
+    assert len(output["dropped"]) == 1
+    assert len(fake.requests) == 2
+
+
+def test_trim_duplicate_id():
+    def checks(payload, schema):
+        result = yes(payload, schema)
+        result["checks"][0].update(supported="no", extra=EXTRA)
+        return result
+
+    fake = Fake(
+        read(proposal(lesson=f"{LONG_RULE} {EXTRA}"), proposal(lesson=LONG_RULE)),
+        checks,
+        questions,
+        add,
+    )
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == 0
+    assert len(output["kept"]) == 1
+    assert len(output["dropped"]) == 1
+    assert len({x["id"] for x in [*output["kept"], output["dropped"][0]["lesson"]]}) == 2
+    assert len([p for p, schema in fake.requests if schema == CHECK_SCHEMA]) == 1
+
+
+def test_eval_trimmed_planted_error(harness):
+    lesson = {**valid_lesson(), "lesson": f"{LONG_RULE} {EXTRA}"}
+    result = harness.check(
+        {"cases": [{"kind": "false_reason_in_lesson", "lesson": lesson}]},
+        Miner(Fake(unsupported(EXTRA), yes)),
+    )
+    assert result["by_kind"]["false_reason_in_lesson"]["caught"] == 1
+    assert result["cases"][0]["check"]["outcome"] == "kept"
