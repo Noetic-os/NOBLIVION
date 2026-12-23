@@ -11,6 +11,7 @@ All notable changes to NOBLIVION. The format follows
 - The offline miner compares lessons without thinking, copies both statements, and uses code to choose the action (NOBLIVION-295).
 - The offline miner corrects shifted line numbers, tests copied unsupported words against the proof, and checks a lesson once more after removal of unsupported sentences (NOBLIVION-295).
 - The offline miner reads at most 12,000 characters in one request, because smaller requests find more useful notes (NOBLIVION-295).
+- The subagent rules hook shows a note only from cosine 0.70 (was 0.68). `tools/eval_thresholds.py` now measures this floor on 36 made-up task texts and not on prompts, and 0.70 has the best F1 there: precision 0.882, recall 0.517 (NOBLIVION-79).
 
 ## 0.1.57 - 2026-12-23
 

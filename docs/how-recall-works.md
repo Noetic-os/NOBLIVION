@@ -346,18 +346,19 @@ prompt and the share of hub rows. See the header of the file.
 ### Measured floors
 
 Each floor is measured on a made-up set of 36 notes, 57 prompts (20 of
-them fit no note) and 24 error lines (10 of them fit no note). The vector
+them fit no note), 36 subagent task texts (10 of them fit no note) and 24
+error lines (10 of them fit no note). The vector
 score floors are measured with the default embedding model,
 `BAAI/bge-small-en-v1.5`, and belong to that model. The `local`
 error recall floor uses no model. Each number describes one path only.
 
-| Path | Floor | Precision | Recall | Prompts or error lines that fit no note and still get rows |
+| Path | Floor | Precision | Recall | Prompts, task texts or error lines that fit no note and still get rows |
 | --- | --- | --- | --- | --- |
 | Note text (no config file) | 0.68 | 0.857 | 0.750 | 1 of 20 |
 | Ranked index (shipped config file), no floor | none | 0.023 | 1.000 | 20 of 20 |
 | Ranked index (shipped config file) | 0.68 | 0.857 | 0.750 | 1 of 20 |
-| Subagent rules, old floor | 0.52 | 0.112 | 1.000 | 16 of 20 |
-| Subagent rules (shipped config file) | 0.68 | 0.857 | 0.750 | 1 of 20 |
+| Subagent rules, old floor | 0.52 | 0.221 | 0.793 | 9 of 10 |
+| Subagent rules (shipped config file) | 0.70 | 0.882 | 0.517 | 0 of 10 |
 | Error recall, `local` mode (default) | 0.39 | 1.000 | 0.643 | 0 of 10 |
 | Error recall, `store` mode | 0.70 | 1.000 | 0.857 | 0 of 10 |
 

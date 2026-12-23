@@ -2391,7 +2391,7 @@ later goal, not a v0.1 gate.
   |---|---|---|---|---|---|---|
   | note text floor `recall.min_score` | prompt hook with no config file: `recall()`, k = 5 | 0.3 | 0.68 | 0.137 / 0.857 | 0.975 / 0.750 | 20 of 20 / 1 of 20 |
   | index floor `NOBLIVION_RECALL_INDEX_MIN_SCORE` | prompt hook with the shipped config file: the ranked index (`_serve_index`), 30 rows, with re-rank and rule rows | none | 0.68 | 0.023 / 0.857 | 1.000 / 0.750 | 20 of 20 / 1 of 20 |
-  | subagent rules floor `subagent_rules_hook.DEFAULT_INDEX_MIN_SCORE` | subagent hook with the shipped config file: the ranked index of `INDEX_DEFAULTS`, 8 rows (NOBLIVION-76) | 0.52 | 0.68 | 0.112 / 0.857 | 1.000 / 0.750 | 16 of 20 / 1 of 20 |
+  | subagent rules floor `subagent_rules_hook.DEFAULT_INDEX_MIN_SCORE` | subagent hook with the shipped config file: the ranked index of `INDEX_DEFAULTS`, 8 rows, for the task texts of `tools/eval/subagent_tasks.json` (NOBLIVION-79) | 0.52 | 0.70 | 0.221 / 0.882 | 0.793 / 0.517 | 9 of 10 / 0 of 10 |
   | error recall local floor `LOCAL_MIN_SCORE` | error hook in `local` mode (the default): `search()` over the memory files | 0.75 | 0.39 | 1.000 / 1.000 | 0.071 / 0.643 | 0 of 10 / 0 of 10 |
   | error recall store floor `STORE_MIN_SCORE` | error hook in `store` mode (off by default): `search()` over the store index | 0.60 | 0.70 | 0.283 / 1.000 | 0.929 / 0.857 | 3 of 10 / 0 of 10 |
   | dedup cosine `dedup.min_cosine` | `noblivion dedup`: pairs of stored vectors | 0.82 | 0.75 | 1.000 / 1.000 | 0.875 / 1.000 | not applicable |
@@ -2419,12 +2419,14 @@ later goal, not a v0.1 gate.
   (`NOBLIVION_RECALL_LABELS`) are a separate output and are not measured.
 
   The subagent rules floor 0.52 is the reference index floor, measured
-  with another embedding model (section 13.2). On the eval set it let
-  rows through for 16 of the 20 prompts without a memory, about 5 wrong
-  rows each. NOBLIVION-76 measured the subagent path the same way as the
-  index path, and 0.68 has the best F1 there too. The eval queries are
-  prompts. A subagent's task text is longer, and the cosines of a long
-  text were not measured.
+  with another embedding model (section 13.2). A subagent's task text is
+  longer than a prompt, so NOBLIVION-79 measures this path with its own
+  list: 36 made-up task texts of 144 to 1,855 characters for the same 36
+  memories, 26 with an expected memory and 10 without one. 0.70 has the
+  best F1 (0.652): 15 right rows, 2 wrong rows, and 14 expected rows not
+  shown. The prompt floor 0.68 gives 16 right and 6 wrong rows (F1 0.627).
+  No floor reaches the precision 0.8 and the recall 0.7 of the `subagent`
+  gate on these texts, so `--check` fails for this path.
 
   The local error score is not a cosine. It is the share of the error's
   words that the memory holds, weighted by idf, so it needs no model. At

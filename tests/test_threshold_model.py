@@ -92,6 +92,52 @@ def test_eval_set_is_well_formed(ev):
         assert 0 < floor["precision"] <= 1 and 0 < floor["recall"] <= 1
 
 
+def test_subagent_floor_is_measured_on_task_texts(ev, monkeypatch, tmp_path):
+    # NOBLIVION-79. A subagent sends its task text, up to 2,000 characters, not a
+    # short prompt. The path is measured on its own list of such texts.
+    data = json.loads(ev.DATA.read_text(encoding="utf-8"))
+    memory_ids = {m["id"] for m in data["recall"]["memories"]}
+    tasks = json.loads(ev.SUBAGENT_TASKS.read_text(encoding="utf-8"))["queries"]
+    assert any(t["expect"] for t in tasks) and any(not t["expect"] for t in tasks)
+    assert all(set(t["expect"]) <= memory_ids for t in tasks)
+    assert all(len(t["q"]) > 137 for t in tasks) and any(len(t["q"]) > 1500 for t in tasks)
+
+    used = {}
+
+    class FakeStore:
+        def __init__(self, *args):
+            self.folders = {ev.RECALL_ROOT: tmp_path}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def measurement(name):
+        def measure(es, hook, queries, grid, **kwargs):
+            used[name] = queries
+            points = [ev.Point(t, 1, 0, 0) for t in grid]
+            extra = {"index": (points[0], points[0]), "subagent": (points[0],)}.get(name)
+            return (points, *extra) if extra else points
+
+        return measure
+
+    monkeypatch.setattr(ev, "EvalStore", FakeStore)
+    monkeypatch.setattr(ev, "dedup_cosines", lambda es: {})
+    monkeypatch.setattr(ev, "measure_dedup", lambda cosines, dups, grid: [ev.Point(0.75, 1, 0, 0)])
+    for name in ("recall", "index", "subagent", "error_recall", "error_local"):
+        monkeypatch.setattr(ev, f"measure_{name}", measurement(name))
+    assert ev.main([]) == 0
+    assert used["subagent"] == tasks
+    assert used["recall"] == used["index"] == data["recall"]["queries"]
+    # Other data has other memories: the task texts have no label there.
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps(data), encoding="utf-8")
+    assert ev.main(["--data", str(other)]) == 0
+    assert used["subagent"] == data["recall"]["queries"]
+
+
 def test_score_queries_counts_true_and_false_hits(ev):
     queries = [{"q": "a", "expect": ["x", "y"]}, {"q": "b", "expect": []}]
     got = {"a": ["x", "z"], "b": ["w"]}

@@ -1,0 +1,205 @@
+{
+  "spdx": "AGPL-3.0-or-later",
+  "about": "Labelled task texts for the subagent rules floor in tools/eval_thresholds.py (NOBLIVION-79). Made-up tasks, as a main session writes them for a subagent. 'expect' names the memories of tools/eval/thresholds.json that hold a rule or a fact the task needs; an empty list means that none does. The texts were written and labelled before the first measurement and were not changed after it. The set is small and has no held-out split.",
+  "queries": [
+    {
+      "q": "Start the local dev server and open the start page. The last start stopped with 'address already in use'. Get it to run and tell me the address.",
+      "expect": [
+        "port_in_use"
+      ]
+    },
+    {
+      "q": "The export button worked in release 4.1 and does nothing in release 4.2. There are about 180 commits between the two tags. Find the commit that broke it and explain what it changed. Do not write a fix yet.",
+      "expect": [
+        "git_bisect"
+      ]
+    },
+    {
+      "q": "Add a setting for the request timeout of the search service. The code has a fixed value of 30 seconds in search/client.py. Read the value from the environment, keep 30 as the default, and list the new setting in the table of docs/settings.md. Add a test for the default and one for an override.",
+      "expect": [
+        "env_var_naming"
+      ]
+    },
+    {
+      "q": "Upgrade the chart library in the admin frontend to version 5. My first try stopped at the install step: npm printed ERESOLVE and said that it was unable to resolve the dependency tree, because another package still asks for version 4 as a peer. Get a clean install, start the admin page and check that the three charts still draw. Report the versions you ended with.",
+      "expect": [
+        "npm_eresolve"
+      ]
+    },
+    {
+      "q": "Users report a security warning in the browser when they open https://example.com since this morning. The warning says that the certificate is no longer valid. Look at the web server and at the job that should have replaced the certificate, find out why it did not run, and restore a valid certificate. Then tell me how we can see such a failure a week before it hits users.",
+      "expect": [
+        "https_certificate_renewal"
+      ]
+    },
+    {
+      "q": "Building the container image of the API takes nine minutes in CI, even if the change is one line of Python. Read the Dockerfile and .dockerignore, and the last five build logs. Find out which steps run again each time and why. Change the Dockerfile so that a small code change builds in less than two minutes. Do not change the base image and do not add a new registry. Report the build time before and after, each as the middle value of three runs.",
+      "expect": [
+        "docker_build_cache"
+      ]
+    },
+    {
+      "q": "Search the repository for every use of the flag fast_search. It was released to ten percent of the users in the spring and has been on for all users since June. Remove the check, the slow code path that nobody reaches now, the tests of the slow path and the entry in the admin page. Keep the behaviour that users have today. List each file you changed, and name any place where the flag had a second meaning so that I can look at it myself.",
+      "expect": [
+        "feature_flags_cleanup"
+      ]
+    },
+    {
+      "q": "Add the table shift_plan to the scheduling service. Each row has an employee, a start, an end and the moment of the last change. The company has shops in Lisbon, Oslo and Helsinki, and a shop manager must see the plan in the local time of the shop. Write the model, the queries for one day and one week, and the endpoint that the web page calls. Pay attention to the night in autumn when an hour occurs twice. Add tests for that night and for a shift that crosses midnight.",
+      "expect": [
+        "timezone_utc"
+      ]
+    },
+    {
+      "q": "The invoice overview in the back office needs between eight and twelve seconds to load. A profile shows that nearly all of the time goes into one SELECT over the tables invoices and customers. Invoices has about forty million rows and grows by a hundred thousand every day. Find out why the statement is slow and propose the smallest change that brings the page under one second. You can use the read replica, which has the same data. Do not change the live database. Return the statement, the cause, the change you propose and the time before and after on the replica.",
+      "expect": [
+        "sql_index_slow_query"
+      ]
+    },
+    {
+      "q": "Split services/orders.py into smaller modules. The file has 2,400 lines and holds the order model, the price rules, the mail texts and the export. I tried it last week: I moved the price rules to services/pricing.py, and then the application did not start any more. The error was: ImportError: cannot import name 'Order' from partially initialized module 'services.orders'. I went back to the old state. Make a plan for the split first, with the direction of each dependency, and then do it in small steps. Every name that other packages import from services.orders today must still work. Run the type checker and the tests after each step.",
+      "expect": [
+        "circular_import"
+      ]
+    },
+    {
+      "q": "tests/integration/test_queue_worker.py::test_stop_during_job fails in roughly one of twelve CI runs. It passes when somebody starts the run again, so the team ignores it. Look at the logs of the last thirty runs and compare a good run with a bad one. Find out what the test waits for and what can happen in a different order. Then make the test dependable. The public interface of the worker must not change, and the test must still prove that a job that is running when the stop signal arrives is finished and not lost. Run the test two hundred times on a loaded machine and report how many runs failed. If the fault is in the worker and not in the test, stop and describe it.",
+      "expect": [
+        "flaky_test_retry"
+      ]
+    },
+    {
+      "q": "Prepare and apply the change of the production database for the new address format. The table customers has one text column address today. After the change it has street, postal_code, city and country, and the old column stays for one more release. Write the migration with a way back. Fill the new columns from the old one in batches of five thousand rows, so that the table is never locked for longer than a second. Try it on a copy of the database first and note how long it takes. When the copy looks right, run it on production this evening after 22:00. Afterwards compare the number of rows and look at fifty random customers. Report the name of the migration file, the run time, the number of rows that could not be split and what you did with them.",
+      "expect": [
+        "db_backup_before_migration"
+      ]
+    },
+    {
+      "q": "The build of the main branch has failed four times since last night. Every log ends with 'write /var/lib/docker/tmp: no space left on device'. The machine is the shared build host, and the other teams are waiting for it. Find out what uses the space. The host has one disk of 500 GB, and we keep the finished packages of the last three releases in /srv/packages: do not touch that folder. Free enough space so that at least twenty builds can run. Then start the failed build again and wait for the result. At the end, propose one simple measure so that this does not happen again next month, and say how much space the measure would have saved. Report the use of the disk before and after, the commands that you ran, and the result of the build.",
+      "expect": [
+        "disk_full_docker"
+      ]
+    },
+    {
+      "q": "Connect the booking service to the new payment provider. We have an account and got two values from the provider: an API key for the test system and an API key for the live system. The documentation is at docs/vendor/payments.pdf. Write a client class with three calls: create a payment, read the state of a payment, and refund a payment. Every call needs a time limit and a clear error when the provider answers with a failure. The service must refuse to start when the key is missing. Use the test system for all tests that go over the network, and mark these tests so that a normal test run skips them. Write a page for the team that explains how a developer gets a working setup on a new laptop, where each value goes and how we change a key when an employee leaves. Do not build the web page for the payment, because another team does that. Return the list of files, the open questions for the provider and the output of the tests.",
+      "expect": [
+        "secrets_in_env_file"
+      ]
+    },
+    {
+      "q": "Release version 7.3 of the web application. The branch release/7.3 is ready and all checks are green. The release has one new page for returns, a new mail template and a change in the way the basket counts discounts. Read the release notes in docs/releases/7.3.md first and check that each item is really on the branch. Build the packages, tag the commit, and roll the version out to our users. Watch the error rate and the response time while you do that. If the error rate rises above one percent, go back to version 7.2 at once and tell me. The support team starts at nine in the morning and must know what is new, so write a short text for them with a picture of the new page. Send me the text before you send it to them. When the release is done, close the milestone and move the open tickets to version 7.4. Return the version that runs, the time at which each step finished, the error rate before and after, and the list of tickets that you moved.",
+      "expect": [
+        "deploy_staging_first"
+      ]
+    },
+    {
+      "q": "We write a dump of the customer database to the storage server every night. The job is green each day, but nobody can say if we could really work with these files after a loss of the server. I must answer this question for an audit on Friday. Read the script scripts/nightly_dump.sh and the settings of the job. Then prove that the newest file is good: bring up an empty database server on the test machine, load the file, and compare it with the live system. Compare the number of tables, the number of rows of the ten largest tables and the newest record in each of them. Start the application against the loaded copy and make sure that a login, a search and an order work. Write down how long every step takes, because the audit asks how long we would be offline. If the file is broken, look for the newest one that is good and tell me its date at once. After the check, remove the copy, because it holds personal data. Write a page of instructions that a colleague who has never done this can follow without help. Then propose how often we should repeat the check and who gets a message when it fails. Return the measured times, the differences you found and the path of the page.",
+      "expect": [
+        "backup_restore_test"
+      ]
+    },
+    {
+      "q": "Rebuild the search index on the build server. The index covers eleven million documents, and the last rebuild took about seven hours. Log in to the build server, check that the disk has at least 80 GB free, and start scripts/rebuild_index.py with the settings in config/index.toml. The last colleague who did this closed the laptop on the way home, the connection was gone, and the rebuild stopped after five hours without a result. Make sure that this cannot happen again. The script writes a progress line every ten thousand documents. Look at the progress once an hour. If the speed falls below two hundred documents per second, look at the load of the machine and tell me before you change anything. When the rebuild is ready, compare the number of documents in the new index with the number in the database. The two numbers may differ by at most one hundred, because documents arrive during the run. Then run the twenty sample searches in tests/search/samples.json against the new index and compare the first five results of each with the old index. Do not switch the application to the new index: I do that myself in the morning. Return the start time, the end time, the two counts, the samples whose results changed, and the path of the log file.",
+      "expect": [
+        "tmux_long_jobs",
+        "ssh_host_alias"
+      ]
+    },
+    {
+      "q": "Write tests for the report generator in reports/generator.py. The module has no tests today, and we want to change it next month. It reads orders from a CSV file, groups them by month and by country, and writes one PDF and one JSON file for each country into an output folder. First read the module and list the behaviour that a user can see. Then write the tests in tests/reports/test_generator.py. Cover at least these cases: an empty input file, one order, two countries in one month, an order with a negative amount, a country name with special characters, an output folder that does not exist, and an output folder that already holds files of an earlier run. Each test creates its own input file and its own output folder, and no test may depend on another test. Do not compare the PDF byte by byte: read the text out of it and compare that. Use the fixtures that exist in tests/conftest.py where they fit, and do not add a new package. Do not change reports/generator.py. If you find a fault in it, write a test that shows the fault, mark it as an expected failure and describe the fault in your answer. Run the new tests and then the full test suite. The suite had 612 passed tests this morning, and it must not have fewer after your change. Also run the new tests in a random order to prove that they do not depend on each other. Return the list of the tests with one line for each, the output of the last run, the faults that you found, and every behaviour that you did not test, with the reason. Keep the answer under three hundred words, and do not paste the code of the tests, because I read it in the file.",
+      "expect": [
+        "tests_use_venv",
+        "pytest_tmp_path"
+      ]
+    },
+    {
+      "q": "The daily sales mail should arrive at 07:00 in Berlin. Since the clocks changed on Sunday it arrives at 08:00. The schedule is in deploy/worker/crontab. Find out why, correct the schedule, and check whether the other nine jobs in the file have the same fault. Write down for each job when it really runs in summer and in winter.",
+      "expect": [
+        "cron_timezone"
+      ]
+    },
+    {
+      "q": "The disk of the application server filled up twice this week. The folder /var/log/app grows by about 40 GB a day since the release on Monday, and most lines are details of single requests that nobody reads. Find the change that caused it, bring the amount of log text back to a normal level, and make sure that errors and warnings are still written. Do not only delete old files.",
+      "expect": [
+        "log_level_prod"
+      ]
+    },
+    {
+      "q": "Set up the frontend on this machine and run its unit tests. When I ran npm install, the file package-lock.json had more than nine thousand changed lines afterwards, although I did not change any package. On the machine of a colleague this does not happen. Find out what is different here. Leave the repository without changes to the lock file, and write the steps for a clean setup into frontend/README.md.",
+      "expect": [
+        "node_version_nvm"
+      ]
+    },
+    {
+      "q": "Go through the package billing and add type annotations. Start with the functions and classes that other packages import. The type checker reports 143 problems for this package today, and we left it out of the check in CI for that reason. Do not change behaviour. Where an annotation shows a real fault, for example a call that passes None to a function that cannot handle it, write it down and do not hide it with an ignore comment. At the end, add the package to the check and report the number of problems that are left.",
+      "expect": [
+        "python_type_hints"
+      ]
+    },
+    {
+      "q": "Somebody added a 300 MB video to the repository two weeks ago, and every clone is now slow. The commit is on the main branch, and at least forty commits came after it. Work out how we can get rid of the file. Compare two ways: take it out of the history completely, or delete it with a normal commit and live with the size. For each way, say what it means for the nine colleagues with open branches and for the build system. Do not run anything that changes the remote repository. Return a recommendation with the exact commands.",
+      "expect": [
+        "no_force_push_main"
+      ]
+    },
+    {
+      "q": "Fix the crash in the image upload. It happens when a user uploads a picture in the HEIC format: the preview service raises a KeyError in preview/meta.py. While you are there, look at the image library: we use version 9 and version 11 is out. Tell me if the newer version would solve the crash on its own. Write a test with the sample file tests/data/phone.heic, correct the fault, and run the tests of the preview service. Return the cause, the change and your advice about the library.",
+      "expect": [
+        "dependency_pinning"
+      ]
+    },
+    {
+      "q": "Review the open change of our new colleague. It is her first larger piece of work, and she waits for an answer today. The change adds a waiting list to the course booking: when a course is full, a person can join the list, and when a place becomes free, the first person gets a mail and has 24 hours to accept. The description is in docs/features/waiting_list.md. Read it first and note what the feature must do. Then read the change from the start to the end. Look at these questions. Does the code do what the description says? What happens when two people cancel in the same second? What happens when the mail cannot be delivered? Can a person be on the list twice? Is the time limit correct when the 24 hours end in the night? Can a user see the names of other people on the list? Do the tests fail when the feature is broken, or do they only run through the code? Check two or three of your suspicions with a small test on your own copy, and do not report a suspicion that you could have checked but did not. Sort your remarks into three groups: must change before we use it, should change, and a matter of taste. Leave out the third group when it has more than five items. For each remark give the file, the line, what happens for the user and a proposal. Write the comments so that I can post them under the change as they are. Also name two things that she did well, with the place in the code. Do not change her branch and do not post anything yourself. If the change is too large to judge in one go, say which part you did not look at. Return the comments in the order of the files, then a summary of at most five sentences that says whether we can use the change, and then the list of the checks that you ran, each with its result and the command. The summary is for the team lead, who does not read code.",
+      "expect": [
+        "code_review_tone"
+      ]
+    },
+    {
+      "q": "Finish the work on the branch feature/gift-cards and get it ready for a pull request. A colleague began it five weeks ago and then moved to another team. The branch has fourteen commits, and since then more than two hundred commits went into main, among them a new version of the price module that the branch uses. Read the notes in docs/features/gift_cards.md and the last messages of the commits to see what is done. By my count, three things are missing: a card cannot be used for a part of its value, the mail to the person who receives the card has no text, and there is no limit on the number of wrong codes that somebody can enter. Bring the branch to the state of main first, solve the conflicts, and run the tests before you write anything new, so that we know which failures come from the update. When you do not know which side of a conflict is right, look at the tests of the price module, because they describe the new behaviour. Then build the three missing parts, one after the other, each with tests and each as its own commit. A card with a value of zero stays in the database, because the bookkeeping needs it. The limit for wrong codes is ten per hour for each customer and a hundred per hour for each address. The text of the mail is in the notes, in four languages. Do not touch the page for the sale of the cards, since the design will change next month. The build server is strict and refuses a branch for small things such as an import that nobody uses, and we lost a day with that last time, so check for such things before each commit. Then push the branch. Do not open the pull request: write its title and its description into your answer, and I open it tomorrow. Return the commits with one line for each, the conflicts and how you solved them, the output of the last test run, and every question that the notes do not answer.",
+      "expect": [
+        "rebase_before_push",
+        "lint_before_commit"
+      ]
+    },
+    {
+      "q": "Compare three hotels in Porto for a team trip of eleven people in May. Give the price for three nights, the distance to the station and the rules for a cancellation.",
+      "expect": []
+    },
+    {
+      "q": "Read the interview notes in research/interviews and find the five wishes that the shop owners name most often. For each wish give the number of interviews and one short quote. Do not add your own ideas.",
+      "expect": []
+    },
+    {
+      "q": "Look at the settings page of the mobile app at a width of 375 pixels. Compare the spacing, the font sizes and the colours with the design file, and list each difference with the measured value and the expected value. Take a picture of each difference. Do not change any code.",
+      "expect": []
+    },
+    {
+      "q": "Write a function that finds the cheapest way to pack a list of boxes into trucks of two sizes. A large truck holds twenty pallets, a small one holds eight. Explain the method in three sentences, say how the run time grows with the number of boxes, and show the result for the sample in examples/boxes.json. A simple method that is at most five percent worse than the best result is good enough.",
+      "expect": []
+    },
+    {
+      "q": "Translate the help texts of the checkout page from English into Danish and Finnish. Keep the placeholders in braces as they are. Use the informal form of address and keep each text shorter than ninety characters. Some texts occur in more than one place, so use the same words each time. Return one JSON file for each language with the same keys as the English file, and a list of the texts that you had to shorten, with the original next to each.",
+      "expect": []
+    },
+    {
+      "q": "Build the page for the seat plan of the theatre. The hall has 22 rows, and the number of seats per row is different. A visitor can zoom, select up to six seats and see the total price. A seat is free, taken, blocked or selected, and people who cannot tell red from green must see the difference too. The page must work with the keyboard and with a screen reader. Use the components in web/ui and do not add a new library. Draw the plan as SVG from the data in fixtures/hall.json. Return a short description of the structure and the open points for the designer.",
+      "expect": []
+    },
+    {
+      "q": "Explain to a new colleague how our recommendation model works. Read the notebook models/recommend/train.ipynb and the two papers in the folder papers. Describe which data goes in, how the model is trained, how a list of products comes out and how we know that the list is good. Use one example of a customer from start to end. Do not use a formula without an explanation in words. Then list the three largest weaknesses of the model, for example what happens with a customer who has never bought anything. Say for each weakness what other companies do about it. The text should be about two pages long, and the reader knows statistics from school but has no knowledge of machine learning.",
+      "expect": []
+    },
+    {
+      "q": "Write the first draft of the annual report for the members of the association. The numbers are in finance/2025.ods, and the reports of the last four years are in the folder archive, so that you can see the tone and the length. The report has five parts: a greeting by the chair, the events of the year, the finances, the members and the plans for next year. Describe the summer festival, the new playground and the work with the two schools, and use the photos in the folder pictures with a caption for each. Show the income and the costs in one table with the values of the previous year next to them, and explain every difference of more than ten percent in one sentence. The number of members fell for the first time, from 412 to 398. State that openly and name the reasons that the survey gives. Do not promise anything for next year that the board has not decided: the decisions are in the minutes of October and November. Return the text as a document with headings, and a separate list of the facts that you could not find.",
+      "expect": []
+    },
+    {
+      "q": "Develop the rules for the opponent in our card game. The player can choose between an easy, a normal and a hard opponent. The easy one plays a random card that is allowed. The normal one remembers the cards of the current round. The hard one also counts the cards that are already gone and estimates what the player still holds. Read rules/game.md first, because our game differs from the common rules in two points: a joker cannot open a round, and the last card may not be an ace. Write the three opponents as separate classes with the same interface, so that we can add a fourth one later. An opponent must decide in less than fifty milliseconds on an old phone. Let the opponents play ten thousand rounds against each other and show how often each one wins. The hard one should beat the normal one in about sixty of a hundred rounds. If it wins much more often, people lose interest, so tell me how you would weaken it. The opponents must not look at cards that a person in their place could not see. Give each opponent a name and three short sentences that it says when it wins or loses. The sentences should be friendly and must not make fun of the player. Return the table with the results, the time per decision for each opponent, and a list of the situations in which the hard opponent still makes a decision that an experienced player would call wrong.",
+      "expect": []
+    },
+    {
+      "q": "Work out a training plan for the half marathon of our running group. Nine people take part: three run for the first time, four want to finish in less than two hours, and two come back after an injury. There are fourteen weeks left. Everyone can train three times a week, and the group runs together on Saturday morning. Make one plan for each of the three levels and show the distance, the speed and the purpose of each session. Raise the distance per week slowly and plan an easier week every fourth week. For the two people with an injury, name the signs at which they must stop and see a doctor, and give an exercise that they can do in the water instead. Add advice for food and drink on the day of the race, for shoes and for sleep in the last week. Do not give advice about medicine. Put each plan on one page that people can print, with a small box next to each session to tick. At the end write a short message for the group that invites everyone to the first training, in a friendly tone and without pressure on the slower runners.",
+      "expect": []
+    }
+  ]
+}

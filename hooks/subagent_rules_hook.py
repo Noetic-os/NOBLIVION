@@ -71,7 +71,7 @@ Environment:
   NOBLIVION_RECALL_*                    as the recall hook. Unset index options
                                       take the defaults in INDEX_DEFAULTS. The
                                       floor NOBLIVION_RECALL_INDEX_MIN_SCORE,
-                                      unset, is DEFAULT_INDEX_MIN_SCORE (0.68)
+                                      unset, is DEFAULT_INDEX_MIN_SCORE (0.70)
                                       for an answer of the measured model and
                                       no floor for another model.
 """
@@ -151,12 +151,11 @@ INPUT_TEXT_KEYS = ("subagent_prompt", "task_description", "prompt")
 # Another model gets no default floor, as the prompt index does
 # (recall_hook.INDEX_MIN_SCORE_ENV). NOBLIVION_RECALL_INDEX_MIN_SCORE that is
 # set is the floor for every model.
-# Measured by tools/eval_thresholds.py on this hook's path (NOBLIVION-76). The
-# old floor 0.52 let rows through for 16 of the 20 queries that no memory
-# answers (precision 0.112, recall 1.000); 0.68 has the best F1 (precision
-# 0.857, recall 0.750, 1 of 20). The eval queries are prompts: a task text is
-# longer, and its cosines were not measured.
-DEFAULT_INDEX_MIN_SCORE = 0.68
+# Measured by tools/eval_thresholds.py on this hook's path with the 36 task
+# texts of tools/eval/subagent_tasks.json (NOBLIVION-79). 0.70 has the best F1
+# (precision 0.882, recall 0.517, no rows for the 10 texts that no memory
+# answers). The prompt index floor 0.68 gives precision 0.727, recall 0.552.
+DEFAULT_INDEX_MIN_SCORE = 0.70
 # The index options of the reference prompt hook setup. Used only for a
 # variable the hook command does not set.
 INDEX_DEFAULTS: Tuple[Tuple[str, str], ...] = (

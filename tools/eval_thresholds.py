@@ -31,12 +31,14 @@ path that compares it with its threshold:
   not part of this path and are not measured.
 - subagent rules floor (``hooks/subagent_rules_hook.py``
   ``DEFAULT_INDEX_MIN_SCORE``): the subagent hook's own ``run()`` for a
-  ``SubagentStart`` event that carries the query as its task text, with the
-  shipped config file, the hook's own index defaults (``INDEX_DEFAULTS``,
+  ``SubagentStart`` event that carries a task text of
+  ``tools/eval/subagent_tasks.json`` (NOBLIVION-79), with the shipped config
+  file, the hook's own index defaults (``INDEX_DEFAULTS``,
   8 rows) and ``NOBLIVION_RECALL_INDEX_MIN_SCORE`` set to each grid value.
-  Each query is the first subagent of its own session. The path is measured
-  once more with the variable unset. The eval queries are prompts: a real
-  task text is longer (NOBLIVION-76).
+  Each text is the first subagent of its own session. The path is measured
+  once more with the variable unset. The task texts belong to the memories of
+  ``thresholds.json``: with ``--data`` or ``--mode evaluate`` this path gets
+  the prompt queries of that data.
 - error recall store floor (``hooks/error_recall_hook.py``
   ``STORE_MIN_SCORE``): the hook's own ``search()`` in ``store`` mode, with
   ``NOBLIVION_ERROR_RECALL_MIN_SCORE`` set to each grid value. The score is
@@ -113,6 +115,7 @@ validate_split = _REPLAY.validate_split
 
 REPO = HERE.parent
 DATA = HERE / "eval" / "thresholds.json"
+SUBAGENT_TASKS = HERE / "eval" / "subagent_tasks.json"
 SHIPPED_CONFIG = REPO / "config" / "config.default.json"
 # NOBLIVION-121: the shipped config also turns on the rules-only prompt path (rows with a rule and
 # an apply text, at most 5). The floor curves measure the cosine floor over every note of the eval
@@ -292,6 +295,9 @@ class EvalStore:
             embedding_service=embedding.EmbeddingService(self.embedding_settings),
             labeller=None,
         )
+        # A task text takes longer to embed than a prompt. On a busy host it can
+        # pass the store's 1 s, and the store then answers by keyword only.
+        self.store.ranker.query_timeout_s = 30.0
         self.thread: threading.Thread | None = None
 
     def __enter__(self) -> EvalStore:
@@ -628,6 +634,11 @@ def check_shipped_config(
     ]
 
 
+def subagent_queries(data: Mapping) -> Sequence[Mapping]:
+    """The task texts of the subagent path, or the prompt queries for data that has none."""
+    return data.get("subagent", data["recall"])["queries"]
+
+
 def run(
     data: Mapping, *, evaluate: bool = False
 ) -> tuple[dict[str, list[Point]], dict[str, float], dict, dict[str, Point]]:
@@ -657,7 +668,7 @@ def run(
             include_off=not evaluate,
         )
         subagent_points, subagent_unset = measure_subagent(
-            es, srh, data["recall"]["queries"], values("subagent", RECALL_GRID)
+            es, srh, subagent_queries(data), values("subagent", RECALL_GRID)
         )
         error_points = measure_error_recall(
             es, erh, data["recall"]["error_queries"], values("error_recall", RECALL_GRID)
@@ -713,6 +724,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         # A renamed heldout fixture is also forbidden as tuning input.
         if not evaluate:
             validate_split(data, read_json(frozen_paths["heldout"]))
+        if not evaluate and data_path.resolve() == DATA.resolve():
+            data = {**data, "subagent": read_json(SUBAGENT_TASKS)}
     except (ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     t0 = time.monotonic()
@@ -761,6 +774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "data_sha256": hashlib.sha256(data_path.read_bytes()).hexdigest(),
                     "sample_sizes": {
                         "queries": len(data["recall"]["queries"]),
+                        "subagent_queries": len(subagent_queries(data)),
                         "error_queries": len(data["recall"]["error_queries"]),
                         "dedup_memories": len(data["dedup"]["memories"]),
                     },

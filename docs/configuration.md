@@ -377,7 +377,7 @@ measure it.
 The subagent rules hook also reads the recall hook settings. When a ranked
 index setting is not set, this hook uses its own defaults: rule rows,
 apply lines, hygiene, re-ranking, row dedupe, the shown set and a cosine
-floor of `0.68`. Like the floor of the ranked index, the default floor
+floor of `0.70`. Like the floor of the ranked index, the default floor
 applies only when the store answer names the embedding model
 `BAAI/bge-small-en-v1.5`. With another model there is no default floor.
 A `NOBLIVION_RECALL_INDEX_MIN_SCORE` that you set applies to every model.
