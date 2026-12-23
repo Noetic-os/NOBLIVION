@@ -332,7 +332,7 @@ ROW_LIMIT = 3000
 # Preserve the check for standalone numbers, including compound numbers.
 _NUMBER = re.compile(r"(?<![\w./:#-])\d+(?:[.:]\d+)*(?![\w/-])")
 _PATH = re.compile(r"[~\w.-]*/[\w./-]+\w|\b[\w-]+\.(?:py|sh|md|json|ya?ml|sql|toml|ts|js|conf)\b")
-_OPTION = re.compile(r"""(?<![\w-])(--?[A-Za-z][\w-]*)(?:[ =](['"]))?""")
+_OPTION = re.compile(r"""(?<![\w`)-])(--?[A-Za-z][\w-]*)(?:[ =](['"]))?""")
 _CODE = re.compile(
     r"^\s*(\d+[:-]\s*)?[+-]?\s*(return\b|def |async def |class |if .*:|elif |else:|"
     r"for .*:|import |from \w[\w.]* import|raise |assert |await |[A-Z_a-z.]+ = |"
@@ -686,10 +686,14 @@ def squeezed(text):
 
 def shown(text, compact):
     """Check literal text, placeholders and file stems against the quotes."""
-    if squeezed(text) in compact:
-        return True
-    pattern = ".+?".join(re.escape(part) for part in re.split(r"<[^<>]+>", squeezed(text)))
-    if re.search(pattern, compact):
+    start = 0
+    # A plain ordered search: a regular expression can take minutes with many placeholders.
+    for index, part in enumerate(re.split(r"<[^<>]+>", squeezed(text))):
+        at = compact.find(part, start + bool(index))
+        if at < 0:
+            break
+        start = at + len(part)
+    else:
         return True
     if ("/" in text or "." in text) and re.fullmatch(r"[\w./-]+", text):
         stem = text.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("-", "_")

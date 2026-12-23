@@ -342,7 +342,7 @@ def check(data, miner=None):
         # Trimming also means the first check found an unsupported claim.
         trimmed = lesson["id"] != case["lesson"]["id"]
         detected = trimmed or verdict.get("supported") == "no"
-        refused = trimmed or verdict["outcome"] == "rejected"
+        refused = verdict["outcome"] == "rejected"
         not_kept[case["kind"]] += refused
         caught[case["kind"]] += detected
         missing[case["kind"]] += verdict["outcome"] == "missing"

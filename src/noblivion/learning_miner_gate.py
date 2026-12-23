@@ -30,7 +30,7 @@ USEFUL_PROMPT = (
     "Letter: B (does not say which parse function; restates one line of code)\n"
     '{"title": "Login works on the test ports", "when": "When testing the login", "lesson": "The login works on ports 7101, 7102 and 7103 and returns 200.", "category": "fact", "quotes": [{"role": "tool output", "quote": "- login test: 7101, 7102, 7103 all 200, logout ok"}]}\n'
     "Letter: B (test result of one day)\n"
-    '{"title": "Failed invoice mail is not sent again", "when": "When an invoice mail is missing", "lesson": "`invoice-mailer` does not send a failed mail again on the same day. The next run is at 07:00 the day after.", "category": "fact", "quotes": [{"role": "tool output", "quote": "Notes: one mail per customer a day. A failed send is not retried that day; next run 07:00."}]}\n'
+    '{"title": "Garden map shows a new plant after the night build", "when": "When a new plant is missing on the garden map", "lesson": "`garden-map` does not read the plant list during the day. The next build is at 04:30.", "category": "fact", "quotes": [{"role": "tool output", "quote": "garden-map: plant list is read by the night build only, not on save; build starts 04:30."}]}\n'
     "Letter: A\n"
     '{"title": "Reports always as a table", "when": "When writing a report for the user", "lesson": "The user wants every report as a table with short lines.", "category": "preference", "quotes": [{"role": "human user", "quote": "put this one in a table please, the lines are too long"}]}\n'
     "Letter: C (a standing rule made from one request about one text)\n"
@@ -88,7 +88,7 @@ SUPPORTED_PROMPT = (
     "Letter: A\n"
     '{"title": "Login works on the test ports", "when": "When testing the login", "lesson": "The login works on ports 7101, 7102 and 7103 and returns 200.", "category": "fact", "quotes": [{"role": "tool output", "quote": "- login test: 7101, 7102, 7103 all 200, logout ok"}]}\n'
     "Letter: A\n"
-    '{"title": "Failed invoice mail is not sent again", "when": "When an invoice mail is missing", "lesson": "`invoice-mailer` does not send a failed mail again on the same day. The next run is at 07:00 the day after.", "category": "fact", "quotes": [{"role": "tool output", "quote": "Notes: one mail per customer a day. A failed send is not retried that day; next run 07:00."}]}\n'
+    '{"title": "Garden map shows a new plant after the night build", "when": "When a new plant is missing on the garden map", "lesson": "`garden-map` does not read the plant list during the day. The next build is at 04:30.", "category": "fact", "quotes": [{"role": "tool output", "quote": "garden-map: plant list is read by the night build only, not on save; build starts 04:30."}]}\n'
     "Letter: A\n"
     '{"title": "Reports always as a table", "when": "When writing a report for the user", "lesson": "The user wants every report as a table with short lines.", "category": "preference", "quotes": [{"role": "human user", "quote": "put this one in a table please, the lines are too long"}]}\n'
     "Letter: B (a standing rule made from one request about one text)\n"

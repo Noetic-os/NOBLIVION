@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import sqlite3
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from noblivion.learning_miner import (
     prepare_rows,
     read_batches,
     read_view,
+    shown,
     trim_lesson,
     unquoted_claim,
     validate_lesson,
@@ -1182,7 +1184,8 @@ def test_eval_trimmed_planted_error(harness):
         Miner(Fake(unsupported(EXTRA), yes, judge)),
     )
     assert result["by_kind"]["false_reason_in_lesson"]["caught"] == 1
-    assert result["by_kind"]["false_reason_in_lesson"]["not_kept"] == 1
+    # The shortened lesson is kept, so it does not count as refused.
+    assert result["by_kind"]["false_reason_in_lesson"]["not_kept"] == 0
     assert result["cases"][0]["check"]["outcome"] == "kept"
 
 
@@ -1337,6 +1340,19 @@ def test_unquoted_path(key, path):
     assert unquoted_claim(lesson) == f"No quote shows the text {path} in {key}."
 
 
+def test_placeholders_are_found_in_order():
+    assert shown("paint <color> on <wall>", "paintredonnorth")
+    assert not shown("paint <color> on <wall>", "paintredon")
+    assert not shown("paint <color> on <wall>", "onredpaint")
+
+
+def test_many_placeholders_do_not_hang():
+    text = "/<a>/<b>/<c>/<d>/<e>/<f>.json"
+    start = time.monotonic()
+    assert not shown(text, "/red/blue/green" * 1000)
+    assert time.monotonic() - start < 1
+
+
 def test_path_repair_nearest_line():
     line = "See manuals/colors.md."
     text = f"{RULE}\n{line}\n\n{line}"
@@ -1381,6 +1397,7 @@ def test_path_cannot_be_repaired(kind):
     "text,quote,missing",
     [
         ("Run paint --dry.", "Run paint.", "--dry"),
+        ("Use a `paint`-based tool.", "Use paint.", None),
         ("Run paint -c 'blue'.", 'Run paint -c "blue".', "-c '"),
         ("Run `paint -c 'blue'`.", 'Run paint -c "blue".', "-c '"),
         ('Run paint -c "blue".', 'Run paint -c "blue".', None),
