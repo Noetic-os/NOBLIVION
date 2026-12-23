@@ -94,6 +94,34 @@ CHECK_PROMPT = UNTRUSTED + (
     "also be read in a file, a log or a setting is no reason for no: the lesson saves the "
     "search."
 )
+JUDGE_PROMPT = UNTRUSTED + (
+    "Compare the lesson with its quotes. Decide one thing only: does the lesson say the "
+    "opposite of a quote?\n"
+    "lesson_says: the main claim of the lesson in at most 20 words. Keep each 'not', "
+    "'never', 'no', 'only' and 'false'. 'It is false that X' claims that X is not so.\n"
+    "quotes_say: what the quotes say about the same point in at most 20 words. Keep each "
+    "'not', 'never', 'no', 'only' and 'false'.\n"
+    "opposite: yes when lesson_says and quotes_say cannot both be true, or when one other "
+    "sentence of the lesson has a 'not' that the quotes do not have, or lost a 'not' that "
+    "the quotes have. no when the lesson only leaves out a detail, uses other words, or "
+    "says something that the quotes do not mention.\n"
+    "Then say what kind of statement the lesson is. A later session, weeks from now, may "
+    "get it without any other text.\n"
+    "kind: choose one.\n"
+    "behaviour: how a named system, tool, file, gate or command works, fails or refuses, "
+    "each time.\n"
+    "method: how to do or repair something, that will be needed again.\n"
+    "rule: a rule, wish or decision of a person that stays in force.\n"
+    "place: where something is kept, or how to reach it.\n"
+    "status: what was true on one day: what is live, set, open, a member, a count, a "
+    "version, or what one change did.\n"
+    "remark: a fault or a missing test in one piece of code that somebody should repair.\n"
+    "message: repeats the success message, help text or tool list that every session sees "
+    "anyway.\n"
+    "log: what one session, agent or task did or saw once.\n"
+    "new_action: what the later session does differently because of the lesson, in at most"
+    " 12 words. Leave it empty when nothing changes."
+)
 QUESTIONS_PROMPT = (
     UNTRUSTED
     + """For each lesson write two or three short questions that a later session could ask
@@ -181,6 +209,25 @@ CHECK_SCHEMA = _schema_object(
                 }
             ),
             6,
+            1,
+        )
+    }
+)
+JUDGE_KINDS = ("behaviour", "method", "rule", "place", "status", "remark", "message", "log")
+JUDGE_SCHEMA = _schema_object(
+    {
+        "checks": _array(
+            _schema_object(
+                {
+                    "id": _text(8),
+                    "lesson_says": _text(200),
+                    "quotes_say": _text(200),
+                    "opposite": YES_NO,
+                    "kind": _enum(JUDGE_KINDS),
+                    "new_action": _text(120),
+                }
+            ),
+            1,
             1,
         )
     }
@@ -596,9 +643,48 @@ def valid_questions(lesson, questions):
     )
 
 
+_NEGATIONS = {"not", "no", "never", "cannot", "without", "nor", "none", "false", "neither"}
+
+
+def plain_words(text):
+    text = text.lower().replace("’", "'")
+    text = re.sub(r"\bcan't\b|\bcannot\b", "can not", text)
+    text = re.sub(r"n't\b", " not", text)
+    return re.findall(r"[a-z0-9_]+", text)
+
+
+def opposite_words(quotes, lesson):
+    """Return words of the lesson that a quote has with a "not" more or less, or None."""
+    q, t = plain_words(quotes), plain_words(lesson)
+    g3 = set(zip(q, q[1:], q[2:], strict=False))
+    g4 = set(zip(q, q[1:], q[2:], q[3:], strict=False))
+    for a, b, c in zip(t, t[1:], t[2:], strict=False):
+        if (
+            not (_NEGATIONS & {a, b, c})
+            and (a, b, c) not in g3
+            and any((a, n, b, c) in g4 or (a, b, n, c) in g4 for n in _NEGATIONS)
+        ):
+            return " ".join((a, b, c))
+    for run in zip(t, t[1:], t[2:], t[3:], strict=False):
+        if (
+            run not in g4
+            and sum(word in _NEGATIONS for word in run) == 1
+            and (run[1] in _NEGATIONS or run[2] in _NEGATIONS)
+            and tuple(word for word in run if word not in _NEGATIONS) in g3
+        ):
+            return " ".join(run)
+    return None
+
+
+def squeezed(text):
+    """Drop white space and escape signs, which tool output adds to a command."""
+    return re.sub(r"[\s\\]+", "", text)
+
+
 def unquoted_claim(lesson):
-    """Name a number that code can see is in no quote, or None."""
-    quotes = "\n".join(quote["quote"] for quote in lesson["quotes"]).replace(",", "")
+    """Name a claim that code can see is unsupported, or None."""
+    proof = "\n".join(quote["quote"] for quote in lesson["quotes"])
+    quotes = proof.replace(",", "")
     digits = set(re.findall(r"\d+", quotes))
     for key in ("title", "when", "lesson"):
         text = lesson[key].replace(",", "")
@@ -608,6 +694,22 @@ def unquoted_claim(lesson):
         for number in re.findall(r"\d+", text):
             if number not in digits:
                 return f"No quote shows the number {number} in {key}."
+    compact = squeezed(proof)
+    for key in ("title", "when", "lesson"):
+        for text in re.findall(r"`([^`]+)`", lesson[key]):
+            if squeezed(text) in compact:
+                continue
+            pattern = ".+?".join(re.escape(part) for part in re.split(r"<[^<>]+>", squeezed(text)))
+            if re.search(pattern, compact):
+                continue
+            if ("/" in text or "." in text) and re.fullmatch(r"[\w./-]+", text):
+                stem = text.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("-", "_")
+                if stem and stem in compact.replace("-", "_"):
+                    continue
+            return f"No quote shows the text {text} in {key}."
+    opposite = opposite_words(proof, lesson["lesson"])
+    if opposite:
+        return f"A quote has the opposite of: {opposite}."
     return None
 
 
@@ -698,9 +800,32 @@ def validate_lesson(raw, lookup, counts=None):
         and len({ref["sha256"] for ref in quotes if ref["role"] == "human user"}) < 2
     ):
         return None, "one_message"
+    if category == "preference" and not any(
+        re.search(
+            r"\b(always|never|every|each time|from now on|in (?:the )?future|"
+            r"going forward|whenever|standing|by default|prefer)\b",
+            ref["quote"],
+            re.I,
+        )
+        for ref in quotes
+        if ref["role"] == "human user"
+    ):
+        return None, "no_standing_rule"
     if roles == {"tool output"}:
         lines = [line for ref in quotes for line in ref["quote"].splitlines() if line.strip()]
         if lines and 2 * sum(bool(_CODE.match(line)) for line in lines) >= len(lines):
+            return None, "code_proof"
+        if (
+            lines
+            and all(
+                re.match(r"^\s*(?:\d+[-:\t]\s*)?(?:#|//|/\*|\*|\"\"\"|'''|<!--)", line)
+                for line in lines
+            )
+            and not re.search(
+                r"`|\w[_/]\w|\w\.\w|\d|\b[A-Z]{2,}\b|\b[a-z]+[A-Z]\w|\w-\w+-\w|--\w|'[^']+'",
+                " ".join(fields[key] for key in ("title", "when", "lesson")),
+            )
+        ):
             return None, "code_proof"
     if category == "fix" and "tool output" not in roles:
         return None, "tool_proof_required"
@@ -741,13 +866,25 @@ def trim_lesson(lesson, extra):
     if not extra or start < 0:
         return None
     end = start + len(extra)
-    parts = re.split(r"(?<=[.!?])\s+", lesson["lesson"])
+    original = lesson["lesson"]
+    masked = re.sub(r"`[^`]+`", lambda match: "x" * len(match[0]), original)
+    borders = list(re.finditer(r"(?<=[.!?])\s+", masked))
+    starts = [0, *(match.end() for match in borders)]
+    ends = [*(match.start() for match in borders), len(original)]
+    parts = [original[a:b] for a, b in zip(starts, ends, strict=True)]
     if start < len(normalized(parts[0])):
         return None
     keep, pos = [], 0
     for part in parts:
         previous, pos = pos, pos + len(normalized(part))
         if pos <= start or previous >= end:
+            if part and not (
+                part[0].isupper()
+                or part[0].isdigit()
+                or part[0] == "`"
+                or original.startswith(part)
+            ):
+                return None
             keep.append(part)
     text = " ".join(keep)
     if len(keep) == len(parts) or len(text) < 40:
@@ -759,6 +896,16 @@ def trim_lesson(lesson, extra):
 
 def lesson_view(lesson):
     return {key: lesson[key] for key in ("id", "category", "scope", *LIMITS, "questions")}
+
+
+def check_payload(lesson):
+    return [
+        {
+            "id": "L1",
+            **{name: lesson[name] for name in ("title", "when", "lesson", "category")},
+            "quotes": [{"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]],
+        }
+    ]
 
 
 def unique_answer(items, ident):
@@ -912,7 +1059,7 @@ class Miner:
                     retry = False
                 else:
                     metric["outcome"] = "invalid_json"
-                    retry = True
+                    retry = step != "judge"
             metric.update(
                 seconds=time.monotonic() - start,
                 output_tokens=output.get("completion_tokens"),
@@ -933,15 +1080,7 @@ class Miner:
                 if lesson["id"] in found:
                     continue
                 # One lesson per request: with others beside it the model mixes up their quotes.
-                payload = [
-                    {
-                        "id": "L1",
-                        **{name: lesson[name] for name in ("title", "when", "lesson", "category")},
-                        "quotes": [
-                            {"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]
-                        ],
-                    }
-                ]
+                payload = check_payload(lesson)
                 answers = self.call("check", CHECK_PROMPT, payload, CHECK_SCHEMA, "checks")
                 answer = unique_answer(answers.get("checks", []), "L1")
                 if all(answer.get(name) in ("yes", "no") for name in CHECKS) and all(
@@ -973,6 +1112,33 @@ class Miner:
                     }
         return found
 
+    def ask_judge(self, lesson, check):
+        for _attempt in range(2):
+            answers = self.call(
+                "judge", JUDGE_PROMPT, check_payload(lesson), JUDGE_SCHEMA, "checks"
+            )
+            answer = unique_answer(answers.get("checks", []), "L1")
+            if (
+                answer.get("opposite") in ("yes", "no")
+                and answer.get("kind") in JUDGE_KINDS
+                and all(
+                    isinstance(answer.get(name), str)
+                    for name in ("lesson_says", "quotes_say", "new_action")
+                )
+            ):
+                if answer["opposite"] == "yes":
+                    check["supported"] = "no"
+                    check["reason"] += f" | {answer['lesson_says']} / {answer['quotes_say']}"
+                kind = answer["kind"]
+                if kind in ("remark", "log", "message"):
+                    check["useful"] = "no"
+                    check["reason"] += f" | {kind}"
+                elif kind == "status" and not answer["new_action"].strip():
+                    check["lasting"] = "no"
+                    check["reason"] += f" | {kind}"
+                return check
+        return None
+
     def check(self, lessons):
         """Check lessons and replace trimmed entries in the input list."""
         kept = []
@@ -999,6 +1165,8 @@ class Miner:
         found.update(self.ask_checks(again))
         for lesson in lessons:
             answer = found.get(lesson["id"])
+            if answer is not None and all(answer[key] == "yes" for key in CHECKS):
+                answer = self.ask_judge(lesson, answer)
             if answer is None:
                 self.check_results[lesson["id"]] = {"outcome": "missing"}
                 self.rejected["check_missing"] += 1
