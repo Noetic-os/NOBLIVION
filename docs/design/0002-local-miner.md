@@ -35,7 +35,7 @@ Causes of the poor first build:
 
 ## Design
 
-One step reads, code takes the proof, one step checks. The model thinks only in the compare step.
+One step reads, code takes the proof, one step checks. No step uses thinking.
 
 1. **Rows and lines.** Use the present rows (at most 3,000 characters). Split each row into lines of at most
    400 characters. Pack at most 20,000 characters in one request. Give a number only to lines of a human
@@ -60,7 +60,14 @@ One step reads, code takes the proof, one step checks. The model thinks only in 
    more in groups of six. Refuse missing answers and lessons that fail this check. Count shifted and
    trimmed lessons.
 5. **Questions.** Ask for the 2 to 3 questions only for lessons that passed the check.
-6. **Compare.** Unchanged, with low thinking. It is the next step to make cheaper.
+6. **Compare, no thinking.** Compare each lesson only with its listed targets. The order of the
+   answer fields is id, note, note_says (200 characters), lesson_says (200 characters), both_true,
+   newer. The model copies both statements before it answers yes or no. Code names the action.
+   An empty note means add. If both_true is yes, strengthen. If both_true is no and newer is yes,
+   update. If both are no, conflict. Ask once more for unusable answers. The planted test had 72
+   equal and 45 contradicting notes. The new form got 70 and 43 right with 11,499 output tokens.
+   The earlier form with thinking got 50 and 42 right with 56,131 output tokens. On the real
+   notes of 13 seen parts, the new form used 7,834 output tokens. The earlier form used 89,704.
 
 There is no pick step.
 

@@ -15,6 +15,7 @@ from noblivion.learning_miner import (
     QUESTIONS_SCHEMA,
     READ_SCHEMA,
     Miner,
+    comparison_decision,
     ebnf,
     evidence,
     lesson_id,
@@ -65,11 +66,12 @@ class Fake:
     def __init__(self, *answers):
         self.answers = iter(answers)
         self.requests = []
+        self.efforts = []
 
     def complete(self, messages, *, max_tokens, timeout, grammar, reasoning_effort=None):
         schemas = (READ_SCHEMA, CHECK_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
         schema = next(schema for schema in schemas if ebnf(schema) == grammar)
-        assert reasoning_effort == (None if schema == COMPARE_SCHEMA else "none")
+        self.efforts.append(reasoning_effort)
         assert timeout == 300
         payload = messages[1]["content"]
         if schema != READ_SCHEMA:
@@ -124,7 +126,14 @@ def add(payload, schema):
     assert schema == COMPARE_SCHEMA
     return {
         "decisions": [
-            {"id": item["id"], "action": "add", "note": "", "reason": ""}
+            {
+                "id": item["id"],
+                "note": "",
+                "note_says": "",
+                "lesson_says": "",
+                "both_true": "yes",
+                "newer": "no",
+            }
             for item in payload["lessons"]
         ]
     }
@@ -326,6 +335,7 @@ def test_read_check_questions_compare():
         QUESTIONS_SCHEMA,
         COMPARE_SCHEMA,
     ]
+    assert fake.efforts == ["none"] * 4
     assert len(wait) == 4
     assert fake.requests[1][0][0]["quotes"] == [{"role": "human user", "quote": RULE}]
     assert "row-1" not in json.dumps(fake.requests)
@@ -480,16 +490,99 @@ def test_unusable_compare_answer_is_asked_once_more():
     assert result == {"lesson-1": {"action": "add"}}
 
 
+def compare_answer(**fields):
+    return {
+        "id": "L1",
+        "note": "N1",
+        "note_says": RULE,
+        "lesson_says": "Use the red notebook for setup.",
+        "both_true": "no",
+        "newer": "no",
+        **fields,
+    }
+
+
+def test_compare_schema_order():
+    assert list(COMPARE_SCHEMA["properties"]["decisions"]["items"]["properties"]) == [
+        "id",
+        "note",
+        "note_says",
+        "lesson_says",
+        "both_true",
+        "newer",
+    ]
+
+
+@pytest.mark.parametrize(
+    "both_true,newer,action",
+    [
+        ("yes", "no", "strengthen"),
+        ("yes", "yes", "strengthen"),
+        ("no", "yes", "update"),
+        ("no", "no", "conflict"),
+    ],
+)
+def test_compare_action_and_reason(both_true, newer, action):
+    request = {"notes": [{"id": "N1"}]}
+    answer = compare_answer(both_true=both_true, newer=newer)
+    assert comparison_decision(request, answer) == {
+        "action": action,
+        "note": "N1",
+        "reason": f"Note: {RULE} Lesson: {answer['lesson_says']}",
+    }
+
+
+def test_compare_empty_note_is_add():
+    assert comparison_decision(
+        {"notes": []}, compare_answer(note="", note_says="", lesson_says="")
+    ) == {"action": "add"}
+
+
+def test_compare_reason_limit():
+    answer = compare_answer(note_says="a" * 500, lesson_says="b" * 500)
+    decision = comparison_decision({"notes": [{"id": "N1"}]}, answer)
+    assert len(decision["reason"]) <= 450
+    assert decision["reason"].startswith("Note: a")
+    assert " Lesson: b" in decision["reason"]
+
+
 def test_unknown_compare_target():
-    answer = {
-        "decisions": [{"id": "L1", "action": "update", "note": "unknown", "reason": "New state"}]
-    }
-    assert Miner(Fake(answer, answer)).compare([valid_lesson()], []) == {
-        "lesson-1": {"action": "undecided"}
-    }
+    answer = {"decisions": [compare_answer(note="unknown")]}
+    fake = Fake(answer, answer)
+    assert Miner(fake).compare([valid_lesson()], []) == {"lesson-1": {"action": "undecided"}}
+    assert len(fake.requests) == 2
     assert Miner(Fake({"decisions": []}, {"decisions": []})).compare([valid_lesson()], []) == {
         "lesson-1": {"action": "undecided"}
     }
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("note", None),
+        ("note", []),
+        ("both_true", None),
+        ("both_true", "maybe"),
+        ("newer", None),
+        ("newer", True),
+    ],
+)
+def test_invalid_compare_field_is_retried(field, value):
+    answer = compare_answer()
+    if value is None:
+        del answer[field]
+    else:
+        answer[field] = value
+    notes = [{"note_id": "note-a", "scope": "project", "statement": RULE}]
+    fake = Fake({"decisions": [answer]}, {"decisions": [compare_answer()]})
+    assert Miner(fake).compare([valid_lesson()], notes)["lesson-1"]["action"] == "conflict"
+    assert len(fake.requests) == 2
+
+
+@pytest.mark.parametrize("newer", ["yes", "no"])
+def test_compare_blank_statements_are_unusable(newer):
+    answer = compare_answer(note_says=" ", lesson_says="", newer=newer)
+    assert comparison_decision({"notes": [{"id": "N1"}]}, answer) is None
 
 
 def test_nearest_scope_and_prior():
@@ -509,8 +602,8 @@ def test_compare_sends_each_lesson_once():
     notes = [{"note_id": "note-a", "scope": "project", "statement": RULE}]
     answer = {
         "decisions": [
-            {"id": "L1", "action": "strengthen", "note": "N1", "reason": ""},
-            {"id": "L2", "action": "strengthen", "note": "L1", "reason": ""},
+            compare_answer(both_true="yes", lesson_says=RULE),
+            compare_answer(id="L2", note="L1", both_true="yes", lesson_says=RULE),
         ]
     }
     fake = Fake(answer)
@@ -526,14 +619,14 @@ def test_strongest_group_answer_wins():
         {"note_id": f"note-{i}", "scope": "project", "statement": RULE * 100} for i in range(16)
     ]
 
-    def answer(action):
+    def answer(both_true, newer):
         def reply(payload, schema):
             note = payload["notes"][0]["id"]
-            return {"decisions": [{"id": "L1", "action": action, "note": note, "reason": "New"}]}
+            return {"decisions": [compare_answer(note=note, both_true=both_true, newer=newer)]}
 
         return reply
 
-    fake = Fake(answer("strengthen"), answer("update"), *[add] * 6)
+    fake = Fake(answer("yes", "no"), answer("no", "yes"), *[add] * 6)
     result = Miner(fake).compare([valid_lesson()], notes)
     assert len(fake.requests) >= 2
     assert result["lesson-1"]["action"] == "update"

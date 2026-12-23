@@ -96,17 +96,30 @@ QUESTIONS_PROMPT = (
 when it needs the lesson. Use only the supplied lesson. Return the id and questions for each lesson.
 Each question must stand alone and name the relevant system, file or command."""
 )
-COMPARE_PROMPT = (
-    UNTRUSTED
-    + """Compare each lesson with the targets listed in its target_ids, and with nothing else.
-A target id that starts with N is a note. One that starts with L is another lesson in
-this request. Notes are shared across lessons. Add only when distinct. Strengthen when
-the same durable lesson gains proof or detail.
-Update or conflict only when both cannot be true or the lesson is a newer state
-of the same thing. Put the target id in note, and give a reason for update or conflict.
-For add use an empty note and an empty reason. Return exactly one decision for
-EVERY lesson id. If no listed target says the same thing or contradicts it, the
-decision is add. Think briefly: compare each pair once."""
+COMPARE_PROMPT = UNTRUSTED + (
+    "Decide for each lesson whether memory already holds it. Compare the lesson with the "
+    "targets\n"
+    "listed in its target_ids, and with nothing else. A target id that starts with N is a "
+    "note. One that\n"
+    "starts with L is another lesson in this request. Fill the fields in this order.\n"
+    "note: the id of the one target that is about the same system, file, command or rule AND "
+    "makes the same\n"
+    "main statement or the opposite one. Most lessons have no such target: then leave note, "
+    "note_says and\n"
+    "lesson_says empty. A target on the same topic that states another fact is not such a "
+    "target.\n"
+    "note_says: copy the words of the target that make this statement, with each 'not', "
+    "'only' and number.\n"
+    "lesson_says: copy the words of the lesson that make this statement, with each 'not', "
+    "'only' and number.\n"
+    "both_true: no when one says 'not', 'only', another number or another result where the "
+    "other does not, so\n"
+    "that a reader would act differently. yes when they say the same, also when one has more "
+    "detail.\n"
+    "newer: yes only when both_true is no and the words of the lesson say that the thing was "
+    "changed, such as\n"
+    "'now', 'since', 'no longer' or 'replaced'. Else no.\n"
+    "Return exactly one decision for EVERY lesson id."
 )
 
 
@@ -130,7 +143,6 @@ def _text(limit):
 FIELDS = {key: _text(limit + 1) for key, limit in LIMITS.items() if key != "why"}
 QUESTIONS = _array(_text(301), 3, 2)
 IDENT = _text(40)
-REASON = _text(300)
 NUMBER = {"type": "integer"}
 YES_NO = _enum(("yes", "no"))
 READ_SCHEMA = _schema_object(
@@ -179,9 +191,11 @@ COMPARE_SCHEMA = _schema_object(
             _schema_object(
                 {
                     "id": IDENT,
-                    "action": _enum(ACTIONS),
                     "note": IDENT,
-                    "reason": REASON,
+                    "note_says": _text(200),
+                    "lesson_says": _text(200),
+                    "both_true": YES_NO,
+                    "newer": YES_NO,
                 }
             ),
             COMPARE_LIMIT,
@@ -778,15 +792,24 @@ def comparison_batches(groups):
 
 def comparison_decision(request, answer):
     """Return the decision in a compare answer, or None when it is not usable."""
-    action, target, reason = answer.get("action"), answer.get("note"), answer.get("reason")
-    if action == "add" and target == "":
+    target = answer.get("note")
+    if target == "":
         return {"action": "add"}
-    if action not in ACTIONS[1:] or target not in [note["id"] for note in request["notes"]]:
+    both_true, newer = answer.get("both_true"), answer.get("newer")
+    if target not in [note["id"] for note in request["notes"]]:
         return None
-    if not isinstance(reason, str):
-        reason = ""
-    if action != "strengthen" and not reason.strip():
+    if both_true not in ("yes", "no") or newer not in ("yes", "no"):
         return None
+    note_says, lesson_says = answer.get("note_says"), answer.get("lesson_says")
+    note_says = note_says.strip()[:200] if isinstance(note_says, str) else ""
+    lesson_says = lesson_says.strip()[:200] if isinstance(lesson_says, str) else ""
+    if both_true == "yes":
+        action = "strengthen"
+    elif not note_says and not lesson_says:
+        return None
+    else:
+        action = "update" if newer == "yes" else "conflict"
+    reason = f"Note: {note_says} Lesson: {lesson_says}"
     return {"action": action, "note": target, "reason": reason}
 
 
@@ -830,7 +853,7 @@ class Miner:
                     max_tokens=MAX_OUTPUT_TOKENS,
                     timeout=300,
                     grammar=grammar,
-                    reasoning_effort=None if step == "compare" else "none",
+                    reasoning_effort="none",
                 )
             except ProviderError as error:
                 metric.update(outcome=error.reason, tokens=error.tokens)

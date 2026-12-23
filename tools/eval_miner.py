@@ -189,7 +189,7 @@ def wait_for_idle_queue():
 
 def new_miner():
     provider = OpenAICompatibleProvider(
-        ENDPOINT, MODEL, local=True, cost_per_million_tokens=0, reasoning_effort="low"
+        ENDPOINT, MODEL, local=True, cost_per_million_tokens=0, reasoning_effort="none"
     )
     return Miner(provider, before_call=wait_for_idle_queue)
 
