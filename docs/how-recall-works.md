@@ -314,7 +314,7 @@ does not compare revisions or infer which statement is correct.
 
 The ranked index can fill a prompt with rows that give the model little to
 act on: project and reference notes, and general notes that fit almost every
-prompt. Three settings, all off by default, shorten it. Each has an env var
+prompt. These settings, all on by default, shorten it. Each has an env var
 and a config key. The env var wins.
 
 | Setting | What it does |
