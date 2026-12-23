@@ -331,6 +331,8 @@ HUMAN_LIMIT = 2000
 ROW_LIMIT = 3000
 # Preserve the check for standalone numbers, including compound numbers.
 _NUMBER = re.compile(r"(?<![\w./:#-])\d+(?:[.:]\d+)*(?![\w/-])")
+_PATH = re.compile(r"[~\w.-]*/[\w./-]+\w|\b[\w-]+\.(?:py|sh|md|json|ya?ml|sql|toml|ts|js|conf)\b")
+_OPTION = re.compile(r"""(?<![\w-])(--?[A-Za-z][\w-]*)(?:[ =](['"]))?""")
 _CODE = re.compile(
     r"^\s*(\d+[:-]\s*)?[+-]?\s*(return\b|def |async def |class |if .*:|elif |else:|"
     r"for .*:|import |from \w[\w.]* import|raise |assert |await |[A-Z_a-z.]+ = |"
@@ -682,6 +684,19 @@ def squeezed(text):
     return re.sub(r"[\s\\]+", "", text)
 
 
+def shown(text, compact):
+    """Check literal text, placeholders and file stems against the quotes."""
+    if squeezed(text) in compact:
+        return True
+    pattern = ".+?".join(re.escape(part) for part in re.split(r"<[^<>]+>", squeezed(text)))
+    if re.search(pattern, compact):
+        return True
+    if ("/" in text or "." in text) and re.fullmatch(r"[\w./-]+", text):
+        stem = text.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("-", "_")
+        return bool(stem and stem in compact.replace("-", "_"))
+    return False
+
+
 def unquoted_claim(lesson):
     """Name a claim that code can see is unsupported, or None."""
     proof = "\n".join(quote["quote"] for quote in lesson["quotes"])
@@ -697,17 +712,18 @@ def unquoted_claim(lesson):
                 return f"No quote shows the number {number} in {key}."
     compact = squeezed(proof)
     for key in ("title", "when", "lesson"):
+        for text in _PATH.findall(lesson[key]):
+            if not shown(text, compact):
+                return f"No quote shows the text {text} in {key}."
+        for match in _OPTION.finditer(lesson[key].replace("\\", "")):
+            name, mark = match.groups()
+            if name not in compact or (
+                mark and not re.search(rf"{re.escape(name)}=?{re.escape(mark)}", compact)
+            ):
+                return f"No quote shows the text {match[0]} in {key}."
         for text in re.findall(r"`([^`]+)`", lesson[key]):
-            if squeezed(text) in compact:
-                continue
-            pattern = ".+?".join(re.escape(part) for part in re.split(r"<[^<>]+>", squeezed(text)))
-            if re.search(pattern, compact):
-                continue
-            if ("/" in text or "." in text) and re.fullmatch(r"[\w./-]+", text):
-                stem = text.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("-", "_")
-                if stem and stem in compact.replace("-", "_"):
-                    continue
-            return f"No quote shows the text {text} in {key}."
+            if not shown(text, compact):
+                return f"No quote shows the text {text} in {key}."
     opposite = opposite_words(proof, lesson["lesson"])
     if opposite:
         return f"A quote has the opposite of: {opposite}."
@@ -752,6 +768,36 @@ def shift_lines(numbers, fields, lookup):
     )
     best = max(offsets, key=lambda offset: (score(offset), -abs(offset)))
     return [n + best for n in numbers] if score(best) > 1.7 * now else numbers
+
+
+def repair_paths(fields, quotes, lookup):
+    """Add the nearest visible line that shows a missing path."""
+    for key in ("title", "when", "lesson"):
+        for path in _PATH.findall(fields[key]):
+            if len(quotes) >= 6:
+                return
+            if shown(path, squeezed("\n".join(ref["quote"] for ref in quotes))):
+                continue
+            cited = [
+                (n, ref["source_id"])
+                for n, line in lookup.items()
+                for ref in quotes
+                if line.row.source["id"] == ref["source_id"]
+                and ref["start"] <= line.start < line.end <= ref["end"]
+            ]
+            candidates = []
+            for n, line in lookup.items():
+                distances = [
+                    abs(n - other) for other, ident in cited if ident == line.row.source["id"]
+                ]
+                if not distances:
+                    continue
+                if squeezed(path) in squeezed(line.row.source["content"][line.start : line.end]):
+                    proof = evidence(line.row, line.start, line.end)
+                    if proof:
+                        candidates.append((min(distances), n, proof))
+            if candidates:
+                quotes.append(min(candidates)[2])
 
 
 def validate_lesson(raw, lookup, counts=None):
@@ -830,6 +876,10 @@ def validate_lesson(raw, lookup, counts=None):
             return None, "code_proof"
     if category == "fix" and "tool output" not in roles:
         return None, "tool_proof_required"
+    original_count = len(quotes)
+    repair_paths(fields, quotes, lookup)
+    if counts is not None and len(quotes) > original_count:
+        counts["path_quoted"] += 1
     if any(contains_injection(quote["quote"]) for quote in quotes):
         return None, "injection"
     lesson = {
@@ -1427,6 +1477,7 @@ class Miner:
             "calls": self.calls,
             "distilled": distilled,
             "shifted": shifts["shifted"],
+            "path_quoted": shifts["path_quoted"],
             "trimmed": self.trimmed,
             "rejected": dict(self.rejected),
             "kept": kept,

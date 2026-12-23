@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import sqlite3
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -1327,6 +1328,73 @@ def test_backtick_proof(text, quote, refused):
         lesson["quotes"][0]["quote"] = quote
         expected = f"No quote shows the text {text} in {key}." if refused else None
         assert unquoted_claim(lesson) == expected
+
+
+@pytest.mark.parametrize("key", ["title", "when", "lesson"])
+@pytest.mark.parametrize("path", ["manuals/colors.md", "colors.md"])
+def test_unquoted_path(key, path):
+    lesson = {**valid_lesson(), key: f"See {path}."}
+    assert unquoted_claim(lesson) == f"No quote shows the text {path} in {key}."
+
+
+def test_path_repair_nearest_line():
+    line = "See manuals/colors.md."
+    text = f"{RULE}\n{line}\n\n{line}"
+    rows, _ = prepare_rows([source(1, text, "tool")])
+    counts = Counter()
+    raw = proposal(category="fact", lesson=f"{RULE} See manuals/colors.md.")
+    lesson, reason = validate_lesson(raw, read_view(rows)[1], counts)
+    assert reason is None
+    assert counts["path_quoted"] == 1
+    assert unquoted_claim(lesson) is None
+    proof = lesson["quotes"][1]
+    assert (proof["start"], proof["end"], proof["quote"]) == (
+        len(RULE) + 1,
+        len(RULE) + 1 + len(line),
+        line,
+    )
+    assert proof["source_id"] == "row-1"
+
+
+@pytest.mark.parametrize("kind", ["other_row", "tool_call", "six_quotes"])
+def test_path_cannot_be_repaired(kind):
+    line = "See manuals/colors.md."
+    raw = proposal(category="fact", lesson=f"{RULE} {line}")
+    if kind == "six_quotes":
+        sources = [source(1, "\n\n".join([RULE] * 6 + [line]), "tool")]
+        raw["lines"] = [{"first": n, "last": n} for n in range(1, 12, 2)]
+    else:
+        sources = [
+            source(1, RULE, "tool"),
+            source(2, line, "tool", kind=kind),
+        ]
+    rows, _ = prepare_rows(sources)
+    counts = Counter()
+    lesson, reason = validate_lesson(raw, read_view(rows)[1], counts)
+    assert reason is None
+    assert counts["path_quoted"] == 0
+    assert len(lesson["quotes"]) == (6 if kind == "six_quotes" else 1)
+    assert unquoted_claim(lesson) == "No quote shows the text manuals/colors.md in lesson."
+
+
+@pytest.mark.parametrize(
+    "text,quote,missing",
+    [
+        ("Run paint --dry.", "Run paint.", "--dry"),
+        ("Run paint -c 'blue'.", 'Run paint -c "blue".', "-c '"),
+        ("Run `paint -c 'blue'`.", 'Run paint -c "blue".', "-c '"),
+        ('Run paint -c "blue".', 'Run paint -c "blue".', None),
+        ('Run paint -c="blue".', 'Run paint -c "blue".', None),
+        ('Run paint -c "blue".', 'Run paint -c="blue".', None),
+        (r"Run paint -c \"blue\".", r"Run paint -c=\"blue\".", None),
+        ("Use read-only mode.", "Use a mode.", None),
+    ],
+)
+def test_option_proof(text, quote, missing):
+    lesson = {**valid_lesson(), "lesson": text}
+    lesson["quotes"][0]["quote"] = quote
+    expected = f"No quote shows the text {missing} in lesson." if missing else None
+    assert unquoted_claim(lesson) == expected
 
 
 def test_trim_backtick_sentence():
