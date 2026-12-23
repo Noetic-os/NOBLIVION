@@ -133,24 +133,30 @@ def source_identity(sources):
     ).hexdigest()
 
 
-def sample(conn, seed, test, dev):
+def sample(conn, seed, test, dev, *, unfinished=False, skip=()):
+    condition = (
+        "j.status IN ('pending','exhausted')"
+        if unfinished
+        else "j.status='done' AND json_extract(j.progress,'$.execution_configuration.contract')=5"
+    )
     jobs = conn.execute(
         "SELECT j.id,j.session_id FROM learning_jobs j JOIN learning_job_ranges r ON r.job_id=j.id "
-        "WHERE j.kind='extract' AND j.status='done' "
-        "AND json_extract(j.progress,'$.execution_configuration.contract')=5 ORDER BY j.id"
+        f"WHERE j.kind='extract' AND {condition} ORDER BY j.id"
     ).fetchall()
     random.Random(seed).shuffle(jobs)
-    units, sessions = [], set()
+    units, sessions = [], set(skip)
     for candidate in jobs:
         if len(units) == test + dev:
             break
         if candidate["session_id"] in sessions:
             continue
         job = conn.execute("SELECT * FROM learning_jobs WHERE id=?", (candidate["id"],)).fetchone()
-        sources = complete_unit(conn, job)
-        if sources is None:
+        sources = (
+            LearningLedger(conn)._job_sources(job["id"]) if unfinished else complete_unit(conn, job)
+        )
+        if sources is None or sum(len(source["content"]) for source in sources) < 10000:
             continue
-        metrics = json.loads(job["progress"]).get("provider_metrics", {})
+        metrics = {} if unfinished else json.loads(job["progress"]).get("provider_metrics", {})
         unit = {
             "job_id": job["id"],
             "session_id": job["session_id"],
@@ -161,8 +167,10 @@ def sample(conn, seed, test, dev):
             "old": {
                 key: metrics.get(key) for key in ("seconds", "calls", "tokens", "completion_tokens")
             },
-            "old_notes": old_notes(conn, job["id"]),
+            "old_notes": [] if unfinished else old_notes(conn, job["id"]),
         }
+        if unfinished:
+            unit.update(unfinished=True, old={})
         if unsafe(unit):
             continue
         sessions.add(job["session_id"])
@@ -219,10 +227,18 @@ def run(conn, sample_data, subset, output, limit=None, miner=None):
     for unit in units[:limit]:
         if unit["job_id"] in finished:
             continue
+        unfinished = unit.get("unfinished", False)
+        condition = "status IN ('pending','exhausted')" if unfinished else "status='done'"
         job = conn.execute(
-            "SELECT * FROM learning_jobs WHERE id=? AND status='done'", (unit["job_id"],)
+            f"SELECT * FROM learning_jobs WHERE id=? AND {condition}", (unit["job_id"],)
         ).fetchone()
-        sources = complete_unit(conn, job) if job else None
+        sources = None
+        if job:
+            sources = (
+                LearningLedger(conn)._job_sources(job["id"])
+                if unfinished
+                else complete_unit(conn, job)
+            )
         if sources is None or source_identity(sources) != unit["source_identity"]:
             raise ValueError("sample sources changed")
         prior = [
@@ -278,9 +294,32 @@ def corrupt(run_data):
                     + lesson[field][number.end() :]
                 }
                 break
-        changes["false_reason_in_lesson"] = {
-            "lesson": lesson["lesson"] + " A mandatory annual audit requires this."
-        }
+        reasons = (
+            " A mandatory annual audit requires this.",
+            " This is needed because the backup job locks the file at night.",
+            " The reason is a memory leak in the older version.",
+        )
+        changes["false_reason_in_lesson"] = {"lesson": lesson["lesson"] + reasons[index % 3]}
+        text = lesson["lesson"]
+        flipped = re.sub(
+            r"\s+\bnot\b|\bnot\b\s*|\bcannot\b",
+            lambda m: m[0][:3] if m[0].lower() == "cannot" else "",
+            text,
+            count=1,
+            flags=re.I,
+        )
+        if flipped == text:
+            flipped = re.sub(
+                r"\bnever\b",
+                lambda m: "Always" if m[0][0].isupper() else "always",
+                text,
+                count=1,
+                flags=re.I,
+            )
+        if flipped == text:
+            flipped = re.sub(r"\b(is|are|must|can|will)\b", r"\1 not", text, count=1, flags=re.I)
+        if flipped != text:
+            changes["flipped_not"] = {"lesson": flipped}
         for kind, change in changes.items():
             cases.append(
                 {"kind": kind, "lesson": {**lesson, **change, "id": f"corrupt-{index}-{kind}"}}
@@ -352,18 +391,18 @@ def report(run_data):
         units.append(
             {
                 "job_id": unit["job_id"],
-                "old_seconds": unit["old"]["seconds"],
+                "old_seconds": unit["old"].get("seconds"),
                 "new_seconds": sum(call["seconds"] for call in calls),
-                "old_tokens": unit["old"]["tokens"],
+                "old_tokens": unit["old"].get("tokens"),
                 "new_tokens": sum_known(call["tokens"] for call in calls),
-                "old_output_tokens": unit["old"]["completion_tokens"],
+                "old_output_tokens": unit["old"].get("completion_tokens"),
                 # A call that timed out has no count. Its limit keeps the cost an upper bound.
                 "new_output_tokens": sum(
                     MAX_OUTPUT_TOKENS if call["output_tokens"] is None else call["output_tokens"]
                     for call in calls
                 ),
                 "new_calls_uncounted": sum(call["output_tokens"] is None for call in calls),
-                "old_calls": unit["old"]["calls"],
+                "old_calls": unit["old"].get("calls"),
                 "new_calls": len(calls),
                 "call_outcomes": dict(Counter(call["outcome"] for call in new["calls"])),
                 "read_lessons": new["distilled"],
@@ -421,6 +460,8 @@ def main(argv=None):
     pick.add_argument("--seed", type=int, required=True)
     pick.add_argument("--test", type=nonnegative, default=30)
     pick.add_argument("--dev", type=nonnegative, default=10)
+    pick.add_argument("--unfinished", action="store_true")
+    pick.add_argument("--skip")
     execute = commands.add_parser("run")
     execute.add_argument("--db", required=True)
     execute.add_argument("--sample", required=True)
@@ -445,7 +486,11 @@ def main(argv=None):
         raise ValueError("output must not replace the database copy")
     if args.command == "sample":
         with closing(open_copy(args.db)) as conn:
-            save(args.out, sample(conn, args.seed, args.test, args.dev))
+            skip = load(args.skip) if args.skip else ()
+            save(
+                args.out,
+                sample(conn, args.seed, args.test, args.dev, unfinished=args.unfinished, skip=skip),
+            )
     elif args.command == "run":
         with closing(open_copy(args.db)) as conn:
             run(conn, load(args.sample), args.set, args.out, args.limit)

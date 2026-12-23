@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- The offline miner checks one lesson per request, rejects one-message preferences, code-only proof, pasted user text and unquoted numbers, and drops claims that the check marks as unquoted (NOBLIVION-295).
+
 - The offline miner compares lessons without thinking, copies both statements, and uses code to choose the action (NOBLIVION-295).
 - The offline miner corrects shifted line numbers, tests copied unsupported words against the proof, and checks a lesson once more after removal of unsupported sentences (NOBLIVION-295).
 - The offline miner reads at most 12,000 characters in one request, because smaller requests find more useful notes (NOBLIVION-295).

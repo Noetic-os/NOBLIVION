@@ -81,7 +81,11 @@ CHECK_PROMPT = UNTRUSTED + (
     "kept. A behaviour that can happen again is lasting, also when it was seen only once. no "
     "for a state seen at one moment: a count, a size, an outage, the status or id of one run,"
     " pull\n"
-    "request, job, branch or session.\n"
+    "request, job, branch or session. Also no for an open remark of a code review, for an option "
+    "or\n"
+    "plan that nobody has decided, for the log of what an agent did once, for the result of one "
+    "test on\n"
+    "one day, and for the path of a file that one session wrote for itself.\n"
     "useful: yes when it can save a later session a mistake, a search or a question. A limit,"
     " a side effect, a\n"
     "refusal, an access path and an unexpected behaviour are useful. no for progress of "
@@ -270,14 +274,20 @@ _TAGS += [
     "hook_prompt",
     "skill-format",
     "side-sessions-event",
+    "pasted_content",
 ]
 # The host stores skill and command texts, summaries of older sessions and pastes as
 # user rows, cut into parts without a mark. They are long; what a person types is short.
 HUMAN_LIMIT = 2000
 # A longer tool output or assistant text becomes several rows, so that each step sees all of it.
 ROW_LIMIT = 3000
-# A number on its own. A digit inside a name, a path or a ticket key is not one.
+# Preserve the check for standalone numbers, including compound numbers.
 _NUMBER = re.compile(r"(?<![\w./:#-])\d+(?:[.:]\d+)*(?![\w/-])")
+_CODE = re.compile(
+    r"^\s*(\d+[:-]\s*)?[+-]?\s*(return\b|def |async def |class |if .*:|elif |else:|"
+    r"for .*:|import |from \w[\w.]* import|raise |assert |await |[A-Z_a-z.]+ = |"
+    r'[A-Z_a-z.]+\(|@|"\w+":)'
+)
 _TAG = re.compile(
     r"<(?P<close>/)?(?P<tag>(?:" + "|".join(map(re.escape, _TAGS)) + r")[\w-]*)(?:\s[^>]*|)>", re.I
 )
@@ -589,9 +599,14 @@ def valid_questions(lesson, questions):
 def unquoted_claim(lesson):
     """Name a number that code can see is in no quote, or None."""
     quotes = "\n".join(quote["quote"] for quote in lesson["quotes"]).replace(",", "")
+    digits = set(re.findall(r"\d+", quotes))
     for key in ("title", "when", "lesson"):
-        for number in _NUMBER.findall(lesson[key].replace(",", "")):
+        text = lesson[key].replace(",", "")
+        for number in _NUMBER.findall(text):
             if not re.search(rf"(?<!\d){re.escape(number)}(?!\d)", quotes):
+                return f"No quote shows the number {number} in {key}."
+        for number in re.findall(r"\d+", text):
+            if number not in digits:
                 return f"No quote shows the number {number} in {key}."
     return None
 
@@ -678,6 +693,15 @@ def validate_lesson(raw, lookup, counts=None):
         "human user" not in roles
     ):
         return None, "human_proof_required"
+    if (
+        category == "preference"
+        and len({ref["sha256"] for ref in quotes if ref["role"] == "human user"}) < 2
+    ):
+        return None, "one_message"
+    if roles == {"tool output"}:
+        lines = [line for ref in quotes for line in ref["quote"].splitlines() if line.strip()]
+        if lines and 2 * sum(bool(_CODE.match(line)) for line in lines) >= len(lines):
+            return None, "code_proof"
     if category == "fix" and "tool output" not in roles:
         return None, "tool_proof_required"
     if any(contains_injection(quote["quote"]) for quote in quotes):
@@ -696,6 +720,18 @@ def validate_lesson(raw, lookup, counts=None):
 
 def normalized(text):
     return "".join(char for char in text.lower() if char.isalnum())
+
+
+_STOP_WORDS = set(
+    "that this with from when then than have been into they their there these those "
+    "also such only must will which where".split()
+)
+
+
+def content_words(text):
+    return {
+        word[:5] for word in re.findall(r"[a-z0-9_]{4,}", text.lower()) if word not in _STOP_WORDS
+    }
 
 
 def trim_lesson(lesson, extra):
@@ -893,39 +929,48 @@ class Miner:
         """Return the usable check answers by lesson id. Ask once more for missing ones."""
         found = {}
         for _attempt in range(2):
-            missing = [lesson for lesson in lessons if lesson["id"] not in found]
-            for offset in range(0, len(missing), 6):
-                batch = {f"L{i}": item for i, item in enumerate(missing[offset : offset + 6], 1)}
+            for lesson in lessons:
+                if lesson["id"] in found:
+                    continue
+                # One lesson per request: with others beside it the model mixes up their quotes.
                 payload = [
                     {
-                        "id": key,
+                        "id": "L1",
                         **{name: lesson[name] for name in ("title", "when", "lesson", "category")},
                         "quotes": [
                             {"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]
                         ],
                     }
-                    for key, lesson in batch.items()
                 ]
                 answers = self.call("check", CHECK_PROMPT, payload, CHECK_SCHEMA, "checks")
-                for key, lesson in batch.items():
-                    answer = unique_answer(answers.get("checks", []), key)
-                    if all(answer.get(name) in ("yes", "no") for name in CHECKS) and all(
-                        isinstance(answer.get(name), str) for name in ("proof", "extra", "need")
+                answer = unique_answer(answers.get("checks", []), "L1")
+                if all(answer.get(name) in ("yes", "no") for name in CHECKS) and all(
+                    isinstance(answer.get(name), str) for name in ("proof", "extra", "need")
+                ):
+                    extra = normalized(answer["extra"])
+                    quotes = " ".join(q["quote"] for q in lesson["quotes"])
+                    proof = normalized(quotes)
+                    if (
+                        answer["supported"] == "no"
+                        and answer["proof"].strip()
+                        and len(extra) >= 12
+                        and extra in proof
                     ):
-                        extra = normalized(answer["extra"])
-                        if (
-                            answer["supported"] == "no"
-                            and answer["proof"].strip()
-                            and len(extra) >= 12
-                            and extra in normalized(" ".join(q["quote"] for q in lesson["quotes"]))
-                        ):
-                            answer["supported"] = "yes"
-                        found[lesson["id"]] = {
-                            **answer,
-                            "reason": " | ".join(
-                                answer[name] for name in ("proof", "extra", "need")
-                            ),
-                        }
+                        answer["supported"] = "yes"
+                    elif (
+                        answer["supported"] == "yes"
+                        and len(extra) >= 4
+                        and extra
+                        in normalized(" ".join(lesson[k] for k in ("title", "when", "lesson")))
+                        and extra not in proof
+                    ):
+                        words = content_words(answer["extra"])
+                        if 3 * len(words & content_words(quotes)) <= len(words):
+                            answer["supported"] = "no"
+                    found[lesson["id"]] = {
+                        **answer,
+                        "reason": " | ".join(answer[name] for name in ("proof", "extra", "need")),
+                    }
         return found
 
     def check(self, lessons):

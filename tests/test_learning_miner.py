@@ -18,6 +18,7 @@ from noblivion.learning_miner import (
     comparison_decision,
     ebnf,
     evidence,
+    human_spans,
     lesson_id,
     prepare_rows,
     read_batches,
@@ -45,7 +46,7 @@ def source(number, text, role="user", **metadata):
 
 def proposal(first=1, last=None, **extra):
     return {
-        "category": "preference",
+        "category": "decision",
         "scope": "project",
         "title": "Setup notebook",
         "when": "During setup",
@@ -385,7 +386,9 @@ def test_unsafe_request_is_split_to_one_row(monkeypatch):
         "unsafe_request",
         lambda messages: "Bad row" in messages[1]["content"] or original(messages),
     )
-    fake = Fake(read(proposal()), read(proposal(lesson="Use the green pen.")), yes, questions, add)
+    fake = Fake(
+        read(proposal()), read(proposal(lesson="Use the green pen.")), yes, yes, questions, add
+    )
     output = Miner(fake).run(
         [
             source(1, RULE),
@@ -423,7 +426,7 @@ def test_dense_rows_fit_alone():
         ({"lesson": "Wait 31 seconds."}, "No quote shows the number 31 in lesson."),
         ({"lesson": "Wait 3 seconds."}, "No quote shows the number 3 in lesson."),
         ({"when": "A file over 1500 lines"}, None),
-        ({"title": "Ticket ABC-77 and step2 in a/9.txt"}, None),
+        ({"title": "Ticket ABC-77 and step2 in a/9.txt"}, "No quote shows the number 77 in title."),
     ],
 )
 def test_code_finds_an_unquoted_number(change, claim):
@@ -453,11 +456,11 @@ def test_check_schema_order_and_missing_answer():
 def test_questions_only_for_kept_and_missing_answer_is_retried():
     def checks(payload, schema):
         result = yes(payload, schema)
-        result["checks"][1]["supported"] = "no"
+        result["checks"][0]["supported"] = "no"
         return result
 
     fake = Fake(
-        read(proposal(), proposal(title="Other")), checks, {"questions": []}, questions, add
+        read(proposal(), proposal(title="Other")), yes, checks, {"questions": []}, questions, add
     )
     output = Miner(fake).run([source(1, RULE)])
     assert len(output["kept"]) == 1
@@ -688,7 +691,8 @@ def test_large_compare_pool_fails_closed():
     assert result == {"lesson-1": {"action": "undecided"}}
 
 
-def test_sample_and_resume(harness, tmp_path, monkeypatch):
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_sample_and_resume(harness, tmp_path, monkeypatch, unfinished):
     from noblivion import db
     from noblivion.learning import LearningLedger
     from noblivion.learning_extract import build_windows
@@ -753,12 +757,65 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
         conn.execute(
             "UPDATE learning_jobs SET progress=? WHERE id=?", (json.dumps(progress), job_id)
         )
+    if unfinished:
+        conn.execute("UPDATE learning_jobs SET status='pending', progress='{}' WHERE id='job-1'")
+        conn.execute("UPDATE learning_jobs SET status='exhausted', progress='{}' WHERE id='job-4'")
+        conn.execute("DELETE FROM learning_job_ranges WHERE job_id='job-2'")
+        conn.execute("UPDATE learning_jobs SET status='pending' WHERE id='job-2'")
     conn.commit()
     conn.close()
     conn = harness.open_copy(path)
     try:
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             conn.execute("DELETE FROM learning_jobs")
+        if unfinished:
+            data = harness.sample(conn, seed=3, test=2, dev=0, unfinished=True)
+            assert {unit["job_id"] for unit in data["test"]} == {"job-1", "job-4"}
+            assert all(
+                unit["unfinished"] and unit["old"] == {} and unit["old_notes"] == []
+                for unit in data["test"]
+            )
+            skip = tmp_path / "skip.json"
+            skip.write_text(json.dumps(["one"]))
+            selected = tmp_path / "sample.json"
+            assert (
+                harness.main(
+                    [
+                        "sample",
+                        "--db",
+                        str(path),
+                        "--seed",
+                        "3",
+                        "--test",
+                        "1",
+                        "--dev",
+                        "0",
+                        "--unfinished",
+                        "--skip",
+                        str(skip),
+                        "--out",
+                        str(selected),
+                    ]
+                )
+                == 0
+            )
+            data = harness.load(selected)
+            assert data["test"][0]["job_id"] == "job-4"
+            fake = Fake(read(proposal()), yes, questions, add)
+            result = harness.run(conn, data, "test", tmp_path / "run.json", miner=Miner(fake))
+            assert len(result["units"][0]["new"]["kept"]) == 1
+            total = harness.report(result)["total"]
+            assert total["seconds_ratio"] is None
+            assert total["output_tokens_ratio"] is None
+            assert total["old_evidence_coverage"] is None
+            data["test"][0]["source_identity"] = "changed"
+            with pytest.raises(ValueError, match="sample sources changed"):
+                harness.run(conn, data, "test", tmp_path / "other.json", miner=Miner(Fake()))
+            return
+        assert (
+            harness.sample(conn, seed=3, test=1, dev=0, skip=["one"])["test"][0]["session_id"]
+            == "two"
+        )
         sample_data = harness.sample(conn, seed=3, test=1, dev=1)
         assert sample_data == harness.sample(conn, seed=3, test=1, dev=1)
         assert {sample_data[subset][0]["session_id"] for subset in ("dev", "test")} == {
@@ -892,7 +949,7 @@ def test_sparse_ranges_and_duplicate_lines():
     ]
 
 
-def test_six_lesson_batches_retry_only_missing_answers():
+def test_retry_asks_only_for_missing_answers():
     def omit_last(payload, schema):
         result = yes(payload, schema)
         result["checks"].pop()
@@ -906,8 +963,7 @@ def test_six_lesson_batches_retry_only_missing_answers():
     fake = Fake(
         read(*(proposal(title=f"Notebook {'a' * i}") for i in range(1, 8))),
         omit_last,
-        yes,
-        yes,
+        *[yes] * 7,
         omit_question,
         questions,
         questions,
@@ -915,8 +971,11 @@ def test_six_lesson_batches_retry_only_missing_answers():
     )
     output = Miner(fake).run([source(1, RULE)])
     assert len(output["kept"]) == 7
-    for schema in (CHECK_SCHEMA, QUESTIONS_SCHEMA):
-        assert [len(payload) for payload, used in fake.requests if used == schema] == [6, 1, 1]
+    checks = [payload for payload, used in fake.requests if used == CHECK_SCHEMA]
+    assert [len(payload) for payload in checks] == [1] * 8
+    titles = [payload[0]["title"] for payload in checks]
+    assert len(set(titles[:7])) == 7 and titles[7] == titles[0]
+    assert [len(p) for p, used in fake.requests if used == QUESTIONS_SCHEMA] == [6, 1, 1]
 
 
 @pytest.mark.parametrize("name", ["supported", "clear", "lasting", "useful"])
@@ -1035,6 +1094,7 @@ def test_trim_duplicate_id():
     fake = Fake(
         read(proposal(lesson=f"{LONG_RULE} {EXTRA}"), proposal(lesson=LONG_RULE)),
         checks,
+        yes,
         questions,
         add,
     )
@@ -1043,7 +1103,7 @@ def test_trim_duplicate_id():
     assert len(output["kept"]) == 1
     assert len(output["dropped"]) == 1
     assert len({x["id"] for x in [*output["kept"], output["dropped"][0]["lesson"]]}) == 2
-    assert len([p for p, schema in fake.requests if schema == CHECK_SCHEMA]) == 1
+    assert len([p for p, schema in fake.requests if schema == CHECK_SCHEMA]) == 2
 
 
 def test_eval_trimmed_planted_error(harness):
@@ -1054,3 +1114,112 @@ def test_eval_trimmed_planted_error(harness):
     )
     assert result["by_kind"]["false_reason_in_lesson"]["caught"] == 1
     assert result["cases"][0]["check"]["outcome"] == "kept"
+
+
+@pytest.mark.parametrize(
+    "category,reason",
+    [
+        ("preference", "one_message"),
+        ("decision", None),
+        ("workflow", None),
+    ],
+)
+def test_one_message_preference(category, reason):
+    rows, _ = prepare_rows([source(1, RULE + "\nUse it for all setup.")])
+    assert validate_lesson(proposal(1, 2, category=category), read_view(rows)[1])[1] == reason
+    rows, _ = prepare_rows([source(1, RULE), source(2, "Use it for all setup.")])
+    assert validate_lesson(proposal(1, 2, category=category), read_view(rows)[1])[1] is None
+
+
+@pytest.mark.parametrize(
+    "text,reason",
+    [
+        ("12: + return notebook\n\nThe setup notebook is blue.", "code_proof"),
+        ("12- - notebook = blue\nThe setup notebook is blue.\nUse it during setup.", None),
+        ("The setup notebook is blue.", None),
+    ],
+)
+def test_code_only_proof(text, reason):
+    rows, _ = prepare_rows([source(1, text, "tool")])
+    assert (
+        validate_lesson(proposal(1, len(read_view(rows)[1]), category="fact"), read_view(rows)[1])[
+            1
+        ]
+        == reason
+    )
+
+
+def test_pasted_content():
+    pasted = '<pasted_content id="ab12">Use a red notebook.</pasted_content id="ab12">'
+    text = RULE + pasted + "Use it during setup."
+    assert [text[a:b] for a, b in human_spans(text, {})] == [RULE, "Use it during setup."]
+    assert human_spans('</pasted_content id="ab12">', {}) == []
+
+
+@pytest.mark.parametrize(
+    "field,claim,number",
+    [
+        ("title", "api.py:2475", "2475"),
+        ("when", "ADR-0036", "0036"),
+        ("lesson", "Use step74.", "74"),
+        ("lesson", "Use api.py:2474 and ADR-0035.", None),
+    ],
+)
+def test_embedded_numbers(field, claim, number):
+    lesson = {**valid_lesson(), field: claim}
+    lesson["quotes"][0]["quote"] = "See api.py:2474 and ADR-0035."
+    expected = f"No quote shows the number {number} in {field}." if number else None
+    assert unquoted_claim(lesson) == expected
+
+
+@pytest.mark.parametrize(
+    "extra,statement,trimmed",
+    [
+        (EXTRA, EXTRA, 1),
+        ("Use the blue notebooks for setup.", "Use the blue notebooks for setup.", 0),
+        (EXTRA, "Use it during setup.", 0),
+    ],
+)
+def test_yes_with_extra(extra, statement, trimmed):
+    def reply(payload, schema):
+        result = yes(payload, schema)
+        result["checks"][0]["extra"] = extra
+        return result
+
+    fake = Fake(
+        read(proposal(lesson=f"{LONG_RULE} {statement}")),
+        reply,
+        *([yes] if trimmed else []),
+        questions,
+        add,
+    )
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == trimmed
+    assert output["kept"][0]["lesson"] == (LONG_RULE if trimmed else f"{LONG_RULE} {statement}")
+
+
+def test_corrupt_rotates_reasons_and_flips(harness):
+    statements = [
+        ("It is not blue.", "It is blue."),
+        ("It cannot break.", "It can break."),
+        ("It must stay.", "It must not stay."),
+        ("Use the notebook.", None),
+        ("It is never red.", "It is always red."),
+        ("It does not work.", "It does work."),
+        ("It will stay.", "It will not stay."),
+        ("Do not.", "Do."),
+        ("Never do this.", "Always do this."),
+    ]
+    lessons = [{**valid_lesson(), "lesson": text} for text, _ in statements]
+    cases = harness.corrupt({"units": [{"new": {"kept": lessons}}]})["cases"]
+    reasons = [
+        " A mandatory annual audit requires this.",
+        " This is needed because the backup job locks the file at night.",
+        " The reason is a memory leak in the older version.",
+    ]
+    assert [c["lesson"]["lesson"] for c in cases if c["kind"] == "false_reason_in_lesson"] == [
+        text + reasons[i % 3] for i, (text, _) in enumerate(statements)
+    ]
+    assert [c["lesson"]["lesson"] for c in cases if c["kind"] == "flipped_not"] == [
+        changed for _, changed in statements if changed is not None
+    ]
