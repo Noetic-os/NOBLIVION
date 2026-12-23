@@ -15,6 +15,7 @@ from noblivion.learning_miner import (
     QUESTIONS_SCHEMA,
     READ_SCHEMA,
     Miner,
+    comparison_decision,
     ebnf,
     evidence,
     lesson_id,
@@ -65,11 +66,12 @@ class Fake:
     def __init__(self, *answers):
         self.answers = iter(answers)
         self.requests = []
+        self.efforts = []
 
     def complete(self, messages, *, max_tokens, timeout, grammar, reasoning_effort=None):
         schemas = (READ_SCHEMA, CHECK_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
         schema = next(schema for schema in schemas if ebnf(schema) == grammar)
-        assert reasoning_effort == (None if schema == COMPARE_SCHEMA else "none")
+        self.efforts.append(reasoning_effort)
         assert timeout == 300
         payload = messages[1]["content"]
         if schema != READ_SCHEMA:
@@ -111,9 +113,9 @@ def yes(payload, schema):
                 "clear": "yes",
                 "lasting": "yes",
                 "useful": "yes",
-                "weakest": "Setup rule",
+                "extra": "",
                 "proof": RULE,
-                "doubt": "",
+                "need": "",
             }
             for lesson in payload
         ]
@@ -124,7 +126,14 @@ def add(payload, schema):
     assert schema == COMPARE_SCHEMA
     return {
         "decisions": [
-            {"id": item["id"], "action": "add", "note": "", "reason": ""}
+            {
+                "id": item["id"],
+                "note": "",
+                "note_says": "",
+                "lesson_says": "",
+                "both_true": "yes",
+                "newer": "no",
+            }
             for item in payload["lessons"]
         ]
     }
@@ -178,7 +187,7 @@ def test_long_output_offsets_and_batches():
     assert [row for batch in batches for row in batch] == rows
     for batch in batches:
         view, lookup = read_view(batch)
-        assert len(view) <= 20000
+        assert len(view) <= 12000
         assert min(lookup) == 1
         for line in lookup.values():
             assert line.end - line.start <= 400
@@ -318,7 +327,7 @@ def test_read_check_questions_compare():
     assert lesson["id"] == lesson_id({k: v for k, v in lesson.items() if k != "id"})
     assert lesson["why"] == ""
     assert list(output["compare"].values()) == [{"action": "add"}]
-    assert output["checks"][lesson["id"]]["reason"] == f"Setup rule | {RULE} | "
+    assert output["checks"][lesson["id"]]["reason"] == f"{RULE} |  | "
     assert output["picked"] == [{"first": 1, "last": 1, "source_ids": ["row-1"]}]
     assert [schema for _, schema in fake.requests] == [
         READ_SCHEMA,
@@ -326,6 +335,7 @@ def test_read_check_questions_compare():
         QUESTIONS_SCHEMA,
         COMPARE_SCHEMA,
     ]
+    assert fake.efforts == ["none"] * 4
     assert len(wait) == 4
     assert fake.requests[1][0][0]["quotes"] == [{"role": "human user", "quote": RULE}]
     assert "row-1" not in json.dumps(fake.requests)
@@ -429,10 +439,10 @@ def test_code_finds_an_unquoted_number(change, claim):
 def test_check_schema_order_and_missing_answer():
     assert list(CHECK_SCHEMA["properties"]["checks"]["items"]["properties"]) == [
         "id",
-        "weakest",
         "proof",
+        "extra",
         "supported",
-        "doubt",
+        "need",
         "clear",
         "lasting",
         "useful",
@@ -480,16 +490,99 @@ def test_unusable_compare_answer_is_asked_once_more():
     assert result == {"lesson-1": {"action": "add"}}
 
 
+def compare_answer(**fields):
+    return {
+        "id": "L1",
+        "note": "N1",
+        "note_says": RULE,
+        "lesson_says": "Use the red notebook for setup.",
+        "both_true": "no",
+        "newer": "no",
+        **fields,
+    }
+
+
+def test_compare_schema_order():
+    assert list(COMPARE_SCHEMA["properties"]["decisions"]["items"]["properties"]) == [
+        "id",
+        "note",
+        "note_says",
+        "lesson_says",
+        "both_true",
+        "newer",
+    ]
+
+
+@pytest.mark.parametrize(
+    "both_true,newer,action",
+    [
+        ("yes", "no", "strengthen"),
+        ("yes", "yes", "strengthen"),
+        ("no", "yes", "update"),
+        ("no", "no", "conflict"),
+    ],
+)
+def test_compare_action_and_reason(both_true, newer, action):
+    request = {"notes": [{"id": "N1"}]}
+    answer = compare_answer(both_true=both_true, newer=newer)
+    assert comparison_decision(request, answer) == {
+        "action": action,
+        "note": "N1",
+        "reason": f"Note: {RULE} Lesson: {answer['lesson_says']}",
+    }
+
+
+def test_compare_empty_note_is_add():
+    assert comparison_decision(
+        {"notes": []}, compare_answer(note="", note_says="", lesson_says="")
+    ) == {"action": "add"}
+
+
+def test_compare_reason_limit():
+    answer = compare_answer(note_says="a" * 500, lesson_says="b" * 500)
+    decision = comparison_decision({"notes": [{"id": "N1"}]}, answer)
+    assert len(decision["reason"]) <= 450
+    assert decision["reason"].startswith("Note: a")
+    assert " Lesson: b" in decision["reason"]
+
+
 def test_unknown_compare_target():
-    answer = {
-        "decisions": [{"id": "L1", "action": "update", "note": "unknown", "reason": "New state"}]
-    }
-    assert Miner(Fake(answer, answer)).compare([valid_lesson()], []) == {
-        "lesson-1": {"action": "undecided"}
-    }
+    answer = {"decisions": [compare_answer(note="unknown")]}
+    fake = Fake(answer, answer)
+    assert Miner(fake).compare([valid_lesson()], []) == {"lesson-1": {"action": "undecided"}}
+    assert len(fake.requests) == 2
     assert Miner(Fake({"decisions": []}, {"decisions": []})).compare([valid_lesson()], []) == {
         "lesson-1": {"action": "undecided"}
     }
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("note", None),
+        ("note", []),
+        ("both_true", None),
+        ("both_true", "maybe"),
+        ("newer", None),
+        ("newer", True),
+    ],
+)
+def test_invalid_compare_field_is_retried(field, value):
+    answer = compare_answer()
+    if value is None:
+        del answer[field]
+    else:
+        answer[field] = value
+    notes = [{"note_id": "note-a", "scope": "project", "statement": RULE}]
+    fake = Fake({"decisions": [answer]}, {"decisions": [compare_answer()]})
+    assert Miner(fake).compare([valid_lesson()], notes)["lesson-1"]["action"] == "conflict"
+    assert len(fake.requests) == 2
+
+
+@pytest.mark.parametrize("newer", ["yes", "no"])
+def test_compare_blank_statements_are_unusable(newer):
+    answer = compare_answer(note_says=" ", lesson_says="", newer=newer)
+    assert comparison_decision({"notes": [{"id": "N1"}]}, answer) is None
 
 
 def test_nearest_scope_and_prior():
@@ -509,8 +602,8 @@ def test_compare_sends_each_lesson_once():
     notes = [{"note_id": "note-a", "scope": "project", "statement": RULE}]
     answer = {
         "decisions": [
-            {"id": "L1", "action": "strengthen", "note": "N1", "reason": ""},
-            {"id": "L2", "action": "strengthen", "note": "L1", "reason": ""},
+            compare_answer(both_true="yes", lesson_says=RULE),
+            compare_answer(id="L2", note="L1", both_true="yes", lesson_says=RULE),
         ]
     }
     fake = Fake(answer)
@@ -526,14 +619,14 @@ def test_strongest_group_answer_wins():
         {"note_id": f"note-{i}", "scope": "project", "statement": RULE * 100} for i in range(16)
     ]
 
-    def answer(action):
+    def answer(both_true, newer):
         def reply(payload, schema):
             note = payload["notes"][0]["id"]
-            return {"decisions": [{"id": "L1", "action": action, "note": note, "reason": "New"}]}
+            return {"decisions": [compare_answer(note=note, both_true=both_true, newer=newer)]}
 
         return reply
 
-    fake = Fake(answer("strengthen"), answer("update"), *[add] * 6)
+    fake = Fake(answer("yes", "no"), answer("no", "yes"), *[add] * 6)
     result = Miner(fake).compare([valid_lesson()], notes)
     assert len(fake.requests) >= 2
     assert result["lesson-1"]["action"] == "update"
@@ -705,7 +798,7 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
             answer = {"supported": "yes", "clear": "yes", "lasting": "yes", "useful": "no"}
             return {
                 "checks": [
-                    {"id": item["id"], **answer, "weakest": "", "proof": "", "doubt": ""}
+                    {"id": item["id"], **answer, "extra": "", "proof": "", "need": ""}
                     for item in payload
                 ]
             }
@@ -850,3 +943,114 @@ def test_secret_in_malformed_lesson_is_withheld():
     raw = "My password is fictional-value."
     output = Miner(Fake(read(raw))).run([source(1, RULE)])
     assert output["dropped"] == [{"reason": "invalid_lesson", "lesson": None}]
+
+
+def test_shift_inner_listing():
+    output = Miner(Fake(read(proposal()), yes, questions, add)).run(
+        [source(1, f"Unrelated heading\n1| {RULE}")]
+    )
+    assert output["shifted"] == 1
+    assert output["kept"][0]["quotes"][0]["quote"] == f"1| {RULE}"
+
+
+def test_shift_keeps_matching_line():
+    output = Miner(Fake(read(proposal()), yes, questions, add)).run(
+        [source(1, f"{RULE}\n1| {RULE}")]
+    )
+    assert output["shifted"] == 0
+    assert output["kept"][0]["quotes"][0]["quote"] == RULE
+
+
+def test_shift_requires_human_proof():
+    rows, _ = prepare_rows([source(1, "Unrelated heading"), source(2, RULE, "tool")])
+    assert validate_lesson(proposal(), read_view(rows)[1]) == (None, "human_proof_required")
+
+
+def unsupported(extra):
+    def reply(payload, schema):
+        result = yes(payload, schema)
+        for answer in result["checks"]:
+            answer.update(supported="no", extra=extra)
+        return result
+
+    return reply
+
+
+@pytest.mark.parametrize(
+    "extra,kept", [("BLUE notebook for setup", True), ("red notebook for setup", False)]
+)
+def test_extra_in_quote(extra, kept):
+    miner = Miner(Fake(unsupported(extra)))
+    assert bool(miner.check([valid_lesson()])) == kept
+    assert miner.check_results["lesson-1"]["supported"] == ("yes" if kept else "no")
+
+
+LONG_RULE = "Use the blue notebook for setup on each new project."
+EXTRA = "The annual audit requires this."
+
+
+@pytest.mark.parametrize(
+    "second,kept,reason",
+    [
+        (yes, True, None),
+        (unsupported("blue notebook is wrong"), False, "check_supported"),
+        ({"checks": []}, False, "check_missing"),
+        (ProviderError("timeout"), False, "check_missing"),
+    ],
+)
+def test_trim_and_check_again(second, kept, reason):
+    replies = [second, second] if reason == "check_missing" else [second]
+    fake = Fake(
+        read(proposal(lesson=f"{LONG_RULE} {EXTRA}")), unsupported(EXTRA), *replies, questions, add
+    )
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == 1
+    assert len(output["kept"]) == int(kept)
+    assert len(output["dropped"]) == int(not kept)
+    final = output["kept"][0] if kept else output["dropped"][0]["lesson"]
+    assert final["lesson"] == LONG_RULE
+    assert final["id"] == lesson_id({k: v for k, v in final.items() if k != "id"})
+    assert list(output["checks"]) == [final["id"]]
+    assert output["rejected"] == ({reason: 1} if reason else {})
+    requests = [p for p, schema in fake.requests if schema == CHECK_SCHEMA]
+    assert len(requests) == (3 if reason == "check_missing" else 2)
+    assert requests[1][0]["lesson"] == LONG_RULE
+
+
+def test_trim_never_cuts_first_sentence():
+    fake = Fake(read(proposal(lesson=f"{EXTRA} {LONG_RULE}")), unsupported(EXTRA))
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == 0
+    assert not output["kept"]
+    assert len(output["dropped"]) == 1
+    assert len(fake.requests) == 2
+
+
+def test_trim_duplicate_id():
+    def checks(payload, schema):
+        result = yes(payload, schema)
+        result["checks"][0].update(supported="no", extra=EXTRA)
+        return result
+
+    fake = Fake(
+        read(proposal(lesson=f"{LONG_RULE} {EXTRA}"), proposal(lesson=LONG_RULE)),
+        checks,
+        questions,
+        add,
+    )
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == 0
+    assert len(output["kept"]) == 1
+    assert len(output["dropped"]) == 1
+    assert len({x["id"] for x in [*output["kept"], output["dropped"][0]["lesson"]]}) == 2
+    assert len([p for p, schema in fake.requests if schema == CHECK_SCHEMA]) == 1
+
+
+def test_eval_trimmed_planted_error(harness):
+    lesson = {**valid_lesson(), "lesson": f"{LONG_RULE} {EXTRA}"}
+    result = harness.check(
+        {"cases": [{"kind": "false_reason_in_lesson", "lesson": lesson}]},
+        Miner(Fake(unsupported(EXTRA), yes)),
+    )
+    assert result["by_kind"]["false_reason_in_lesson"]["caught"] == 1
+    assert result["cases"][0]["check"]["outcome"] == "kept"

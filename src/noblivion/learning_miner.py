@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from collections import Counter
@@ -62,27 +63,32 @@ READ_PROMPT = UNTRUSTED + (
 )
 CHECK_PROMPT = UNTRUSTED + (
     "Check each lesson using only its quotes. Fill the fields in this order.\n"
-    "weakest: the part of the lesson, the reason or the category that the quotes show least "
-    "well. Compare every\n"
-    "number, name, 'not', cause and step with the quotes before you choose.\n"
-    "proof: copy the words of a quote that show this part, or write: not shown. When the quotes "
-    "say something\n"
-    "else, write: contradicts, and the words.\n"
-    "supported: yes when the quotes show the weakest part, in the same or other words. no when "
-    "they do not show it,\n"
-    "or say another number, name or direction, or are about something else.\n"
-    "doubt: the best argument that a later session does not need this lesson, in a few words.\n"
+    "proof: copy the words of a quote that show the main statement of the lesson. Leave it "
+    "empty when no quote shows it.\n"
+    "extra: go through the lesson and compare each reason, 'not', number, name and step with "
+    "the quotes. Copy the words of\n"
+    "the lesson that no quote shows, or that a quote contradicts. Leave it empty when the "
+    "quotes show everything.\n"
+    "supported: yes when proof shows the main statement and extra is empty or only a harmless"
+    " detail. no when proof is\n"
+    "empty, or when extra holds a reason, a number, a direction or a step that a reader would"
+    " act on.\n"
+    "need: one task or question of a later session where this lesson helps, in a few words. "
+    "Leave it empty when you find none.\n"
     "clear: can a reader who did not see the session understand the lesson?\n"
-    "lasting: yes for how a system, tool, file or gate works, for a rule, a wish, a setting and "
-    "where something is\n"
-    "kept. no for a state seen at one moment: a count, a size, an outage, the status or id of "
-    "one run, pull\n"
+    "lasting: yes for how a system, tool, file or gate works, for a rule, a wish, a setting "
+    "and where something is\n"
+    "kept. A behaviour that can happen again is lasting, also when it was seen only once. no "
+    "for a state seen at one moment: a count, a size, an outage, the status or id of one run,"
+    " pull\n"
     "request, job, branch or session.\n"
-    "useful: yes when it can save a later session a mistake, a search or a question. A limit, a "
-    "side effect, a\n"
-    "refusal, an access path and an unexpected behaviour are useful. no for progress of finished "
-    "work, for what\n"
-    "everybody knows, and for a result that matters only once."
+    "useful: yes when it can save a later session a mistake, a search or a question. A limit,"
+    " a side effect, a\n"
+    "refusal, an access path and an unexpected behaviour are useful. no for progress of "
+    "finished work, for what\n"
+    "everybody knows, and for a result that matters only once. That the fact can\n"
+    "also be read in a file, a log or a setting is no reason for no: the lesson saves the "
+    "search."
 )
 QUESTIONS_PROMPT = (
     UNTRUSTED
@@ -90,17 +96,30 @@ QUESTIONS_PROMPT = (
 when it needs the lesson. Use only the supplied lesson. Return the id and questions for each lesson.
 Each question must stand alone and name the relevant system, file or command."""
 )
-COMPARE_PROMPT = (
-    UNTRUSTED
-    + """Compare each lesson with the targets listed in its target_ids, and with nothing else.
-A target id that starts with N is a note. One that starts with L is another lesson in
-this request. Notes are shared across lessons. Add only when distinct. Strengthen when
-the same durable lesson gains proof or detail.
-Update or conflict only when both cannot be true or the lesson is a newer state
-of the same thing. Put the target id in note, and give a reason for update or conflict.
-For add use an empty note and an empty reason. Return exactly one decision for
-EVERY lesson id. If no listed target says the same thing or contradicts it, the
-decision is add. Think briefly: compare each pair once."""
+COMPARE_PROMPT = UNTRUSTED + (
+    "Decide for each lesson whether memory already holds it. Compare the lesson with the "
+    "targets\n"
+    "listed in its target_ids, and with nothing else. A target id that starts with N is a "
+    "note. One that\n"
+    "starts with L is another lesson in this request. Fill the fields in this order.\n"
+    "note: the id of the one target that is about the same system, file, command or rule AND "
+    "makes the same\n"
+    "main statement or the opposite one. Most lessons have no such target: then leave note, "
+    "note_says and\n"
+    "lesson_says empty. A target on the same topic that states another fact is not such a "
+    "target.\n"
+    "note_says: copy the words of the target that make this statement, with each 'not', "
+    "'only' and number.\n"
+    "lesson_says: copy the words of the lesson that make this statement, with each 'not', "
+    "'only' and number.\n"
+    "both_true: no when one says 'not', 'only', another number or another result where the "
+    "other does not, so\n"
+    "that a reader would act differently. yes when they say the same, also when one has more "
+    "detail.\n"
+    "newer: yes only when both_true is no and the words of the lesson say that the thing was "
+    "changed, such as\n"
+    "'now', 'since', 'no longer' or 'replaced'. Else no.\n"
+    "Return exactly one decision for EVERY lesson id."
 )
 
 
@@ -124,7 +143,6 @@ def _text(limit):
 FIELDS = {key: _text(limit + 1) for key, limit in LIMITS.items() if key != "why"}
 QUESTIONS = _array(_text(301), 3, 2)
 IDENT = _text(40)
-REASON = _text(300)
 NUMBER = {"type": "integer"}
 YES_NO = _enum(("yes", "no"))
 READ_SCHEMA = _schema_object(
@@ -149,10 +167,10 @@ CHECK_SCHEMA = _schema_object(
             _schema_object(
                 {
                     "id": _text(8),
-                    "weakest": _text(160),
                     "proof": _text(200),
+                    "extra": _text(160),
                     "supported": YES_NO,
-                    "doubt": _text(160),
+                    "need": _text(160),
                     "clear": YES_NO,
                     "lasting": YES_NO,
                     "useful": YES_NO,
@@ -173,9 +191,11 @@ COMPARE_SCHEMA = _schema_object(
             _schema_object(
                 {
                     "id": IDENT,
-                    "action": _enum(ACTIONS),
                     "note": IDENT,
-                    "reason": REASON,
+                    "note_says": _text(200),
+                    "lesson_says": _text(200),
+                    "both_true": YES_NO,
+                    "newer": YES_NO,
                 }
             ),
             COMPARE_LIMIT,
@@ -421,7 +441,7 @@ class Line:
 
 
 LINE_LIMIT = 400
-READ_LIMIT = 20000
+READ_LIMIT = 12000
 
 
 def row_view(row, first=1):
@@ -466,7 +486,7 @@ def read_view(rows):
 def read_batches(rows):
     """Pack whole prepared rows, including line numbers and headers in the limit.
 
-    Even a ROW_LIMIT row of newlines fits alone after numbering starts at one.
+    A row over the limit goes alone. A ROW_LIMIT row of newlines has at most 20,000 characters.
     """
     batch, size, numbered = [], 0, 0
     for row in rows:
@@ -581,7 +601,42 @@ def lesson_id(lesson):
     return "lesson-" + hashlib.sha256(identity.encode()).hexdigest()
 
 
-def validate_lesson(raw, lookup):
+def shift_lines(numbers, fields, lookup):
+    """Move all cited lines by one offset when the words match much better."""
+    if not numbers:
+        return numbers
+
+    def words(text):
+        return set(re.findall(r"[A-Za-z_][\w./-]{2,}|\d{2,}", text.lower()))
+
+    claim = words(" ".join(fields[key] for key in ("title", "when", "lesson")))
+    if not claim:
+        return numbers
+    lines = {
+        n: words(line.row.source["content"][line.start : line.end]) for n, line in lookup.items()
+    }
+    df = Counter(word for line in lines.values() for word in line)
+    weights = {word: math.log(1 + len(lines) / (1 + df[word])) for word in claim}
+    full = sum(weights.values())
+    matches = {n: line & claim for n, line in lines.items()}
+
+    def score(offset):
+        matched = set().union(*(matches[n + offset] for n in numbers))
+        return sum(weights[word] for word in sorted(matched)) / full
+
+    now = score(0)
+    if now >= 0.2:
+        return numbers
+    offsets = (
+        offset
+        for offset in range(min(lookup) - min(numbers), max(lookup) - max(numbers) + 1)
+        if all(n + offset in lookup for n in numbers)
+    )
+    best = max(offsets, key=lambda offset: (score(offset), -abs(offset)))
+    return [n + best for n in numbers] if score(best) > 1.7 * now else numbers
+
+
+def validate_lesson(raw, lookup, counts=None):
     """Return a validated lesson or one fixed rejection code."""
     if not isinstance(raw, dict):
         return None, "invalid_lesson"
@@ -601,8 +656,11 @@ def validate_lesson(raw, lookup):
     numbers = cited_lines(raw.get("lines"), lookup)
     if len(numbers) > 30:
         return None, "too_many_lines"
+    shifted = shift_lines(numbers, fields, lookup)
+    if counts is not None and shifted != numbers:
+        counts["shifted"] += 1
     quotes, dates = [], []
-    for row, start, end in proof_lines(numbers, lookup):
+    for row, start, end in proof_lines(shifted, lookup):
         proof = evidence(row, start, end)
         if proof is None:
             continue
@@ -634,6 +692,33 @@ def validate_lesson(raw, lookup):
     if unsafe(lesson):
         return None, "secret"
     return lesson, None
+
+
+def normalized(text):
+    return "".join(char for char in text.lower() if char.isalnum())
+
+
+def trim_lesson(lesson, extra):
+    """Remove whole unsupported sentences after the first sentence."""
+    extra = normalized(extra)
+    start = normalized(lesson["lesson"]).find(extra)
+    if not extra or start < 0:
+        return None
+    end = start + len(extra)
+    parts = re.split(r"(?<=[.!?])\s+", lesson["lesson"])
+    if start < len(normalized(parts[0])):
+        return None
+    keep, pos = [], 0
+    for part in parts:
+        previous, pos = pos, pos + len(normalized(part))
+        if pos <= start or previous >= end:
+            keep.append(part)
+    text = " ".join(keep)
+    if len(keep) == len(parts) or len(text) < 40:
+        return None
+    trimmed = {key: value for key, value in lesson.items() if key != "id"}
+    trimmed["lesson"] = text
+    return {**trimmed, "id": lesson_id(trimmed)}
 
 
 def lesson_view(lesson):
@@ -707,15 +792,24 @@ def comparison_batches(groups):
 
 def comparison_decision(request, answer):
     """Return the decision in a compare answer, or None when it is not usable."""
-    action, target, reason = answer.get("action"), answer.get("note"), answer.get("reason")
-    if action == "add" and target == "":
+    target = answer.get("note")
+    if target == "":
         return {"action": "add"}
-    if action not in ACTIONS[1:] or target not in [note["id"] for note in request["notes"]]:
+    both_true, newer = answer.get("both_true"), answer.get("newer")
+    if target not in [note["id"] for note in request["notes"]]:
         return None
-    if not isinstance(reason, str):
-        reason = ""
-    if action != "strengthen" and not reason.strip():
+    if both_true not in ("yes", "no") or newer not in ("yes", "no"):
         return None
+    note_says, lesson_says = answer.get("note_says"), answer.get("lesson_says")
+    note_says = note_says.strip()[:200] if isinstance(note_says, str) else ""
+    lesson_says = lesson_says.strip()[:200] if isinstance(lesson_says, str) else ""
+    if both_true == "yes":
+        action = "strengthen"
+    elif not note_says and not lesson_says:
+        return None
+    else:
+        action = "update" if newer == "yes" else "conflict"
+    reason = f"Note: {note_says} Lesson: {lesson_says}"
     return {"action": action, "note": target, "reason": reason}
 
 
@@ -728,6 +822,7 @@ class Miner:
         self.calls = []
         self.rejected = Counter()
         self.check_results = {}
+        self.trimmed = 0
 
     def call(self, step, prompt, data, schema, key):
         messages = [
@@ -758,7 +853,7 @@ class Miner:
                     max_tokens=MAX_OUTPUT_TOKENS,
                     timeout=300,
                     grammar=grammar,
-                    reasoning_effort=None if step == "compare" else "none",
+                    reasoning_effort="none",
                 )
             except ProviderError as error:
                 metric.update(outcome=error.reason, tokens=error.tokens)
@@ -815,25 +910,48 @@ class Miner:
                 for key, lesson in batch.items():
                     answer = unique_answer(answers.get("checks", []), key)
                     if all(answer.get(name) in ("yes", "no") for name in CHECKS) and all(
-                        isinstance(answer.get(name), str) for name in ("weakest", "proof", "doubt")
+                        isinstance(answer.get(name), str) for name in ("proof", "extra", "need")
                     ):
+                        extra = normalized(answer["extra"])
+                        if (
+                            answer["supported"] == "no"
+                            and answer["proof"].strip()
+                            and len(extra) >= 12
+                            and extra in normalized(" ".join(q["quote"] for q in lesson["quotes"]))
+                        ):
+                            answer["supported"] = "yes"
                         found[lesson["id"]] = {
                             **answer,
                             "reason": " | ".join(
-                                answer[name] for name in ("weakest", "proof", "doubt")
+                                answer[name] for name in ("proof", "extra", "need")
                             ),
                         }
         return found
 
     def check(self, lessons):
+        """Check lessons and replace trimmed entries in the input list."""
         kept = []
         found = {}
         for lesson in lessons:
             claim = unquoted_claim(lesson)
             if claim:
                 found[lesson["id"]] = {**dict.fromkeys(CHECKS, "yes"), "supported": "no"}
-                found[lesson["id"]]["reason"] = claim + " | not shown | "
+                found[lesson["id"]]["reason"] = " | " + claim + " | "
         found.update(self.ask_checks([x for x in lessons if x["id"] not in found]))
+        ids = {lesson["id"] for lesson in lessons}
+        again = []
+        for index, lesson in enumerate(lessons):
+            answer = found.get(lesson["id"], {})
+            if answer.get("supported") != "no" or not answer.get("proof", "").strip():
+                continue
+            trimmed = trim_lesson(lesson, answer["extra"])
+            if trimmed is None or trimmed["id"] in ids:
+                continue
+            ids.add(trimmed["id"])
+            lessons[index] = trimmed
+            again.append(trimmed)
+        self.trimmed += len(again)
+        found.update(self.ask_checks(again))
         for lesson in lessons:
             answer = found.get(lesson["id"])
             if answer is None:
@@ -952,11 +1070,13 @@ class Miner:
         self.calls = []
         self.rejected = Counter()
         self.check_results = {}
+        self.trimmed = 0
         rows, counts = prepare_rows(sources)
         picked = set()
         lessons, dropped = [], []
         lesson_ids = set()
         distilled = 0
+        shifts = Counter()
         for batch in read_batches(rows):
             for answer, lookup in self.read(batch):
                 points = answer.get("points")
@@ -968,7 +1088,7 @@ class Miner:
                                 picked.add(lookup[number].row.number)
                 for raw in answer["lessons"]:
                     distilled += 1
-                    lesson, reason = validate_lesson(raw, lookup)
+                    lesson, reason = validate_lesson(raw, lookup, shifts)
                     if reason:
                         self.rejected[reason] += 1
                         dropped.append(
@@ -1015,6 +1135,8 @@ class Miner:
             "counts": dict(counts),
             "calls": self.calls,
             "distilled": distilled,
+            "shifted": shifts["shifted"],
+            "trimmed": self.trimmed,
             "rejected": dict(self.rejected),
             "kept": kept,
             "dropped": dropped,

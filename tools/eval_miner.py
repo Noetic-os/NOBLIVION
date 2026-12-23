@@ -189,7 +189,7 @@ def wait_for_idle_queue():
 
 def new_miner():
     provider = OpenAICompatibleProvider(
-        ENDPOINT, MODEL, local=True, cost_per_million_tokens=0, reasoning_effort="low"
+        ENDPOINT, MODEL, local=True, cost_per_million_tokens=0, reasoning_effort="none"
     )
     return Miner(provider, before_call=wait_for_idle_queue)
 
@@ -291,16 +291,17 @@ def corrupt(run_data):
 def check(data, miner=None):
     miner = miner or new_miner()
     cases = data["cases"]
-    miner.check([case["lesson"] for case in cases])
+    lessons = [case["lesson"] for case in cases]
+    miner.check(lessons)
     totals = Counter(case["kind"] for case in cases)
     caught, missing = Counter(), Counter()
     checked = []
-    for case in cases:
-        verdict = miner.check_results[case["lesson"]["id"]]
+    for case, lesson in zip(cases, lessons, strict=True):
+        verdict = miner.check_results[lesson["id"]]
         # A failed check rejects the lesson in normal mining. Count missing
         # verdicts separately here so failures cannot inflate the detection rate.
-        # Every planted error is an unsupported claim, so only that answer finds it.
-        detected = verdict.get("supported") == "no"
+        # Trimming also means the first check found an unsupported claim.
+        detected = lesson["id"] != case["lesson"]["id"] or verdict.get("supported") == "no"
         caught[case["kind"]] += detected
         missing[case["kind"]] += verdict["outcome"] == "missing"
         checked.append({**case, "caught": detected, "check": verdict})
