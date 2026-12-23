@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+
 # 0002: The miner for a local model
 
 Status: chosen for build under NOBLIVION-295. It is not live. The held-out test decides if it can go live.
