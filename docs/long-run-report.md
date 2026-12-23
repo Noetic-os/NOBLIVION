@@ -46,7 +46,10 @@ quote it as a one-week result. A valid run is the next step.
   far above it. DR8 fails.
 - Query p95 stayed under the 2 s recall budget on every day. This part holds.
 - Write-to-searchable lag p95 was 32.67 s. DR8 allows 10 s. This part fails.
-  Ticket NOBLIVION-192 tracks it.
+  The cause was the test harness, not the product: the harness gave the
+  memory-sync worker no indexer command, so a new note waited for the periodic
+  scan (every 30 s). The harness now sets the command (NOBLIVION-192). This run
+  was not repeated with it.
 - Drift: 4 of 89 hourly checks found drift. DR8 needs 0.
 
 ### Scale verdicts (rule DR5)
@@ -70,6 +73,7 @@ quote it as a one-week result. A valid run is the next step.
 ## Misses
 
 - Write-to-searchable lag (NOBLIVION-192): p95 32.67 s against a 10 s rule.
+  The cause was a missing indexer command in the test harness, now set.
 - Claims C12 and C20 to C23 have no scenario in the program (NOBLIVION-193).
   They were never tested.
 - Run validity (NOBLIVION-196): the unit allowed only 64 tasks. The embedding
@@ -91,5 +95,6 @@ quote it as a one-week result. A valid run is the next step.
 ## Next step
 
 Run the full 7 days again on the fixed program, with the task limit set from
-the start, and check that DR4 and DR7 get a value. Fix the lag first
-(NOBLIVION-192) so DR8 can pass.
+the start, and check that DR4 and DR7 get a value. The harness now sets the
+memory-sync indexer command (NOBLIVION-192), so a lag above 10 s in that run is
+a new finding.

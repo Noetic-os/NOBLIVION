@@ -126,19 +126,20 @@ def test_run_compressed_skips_events_already_done():
     assert len(calls) == 1
 
 
-def test_c2_report_judges_with_the_registered_params_and_names_the_lag_ticket():
+def test_c2_report_judges_with_the_registered_params_and_excuses_no_lag_miss():
     days = [f"vday-{n}" for n in range(1, 8)]
     rows = []
     for d in days:
         for _ in range(800):
             rows.append({"day": d, "kind": "query", "ok": True, "status": 200, "ms": 100.0})
-        rows.append({"day": d, "kind": "write", "ok": True, "lag_s": 30.0})  # the known fault
+        rows.append({"day": d, "kind": "write", "ok": True, "lag_s": 30.0})  # over the 10 s rule
         rows.append({"day": d, "kind": "drift", "drift": 0})
         for _ in range(3):
             rows.append({"day": d, "kind": "resources", "quick_check": "ok", "rss_mb": 500.0})
     got = health.c2_report(rows, params=PARAMS)
     assert not got["evaluate"]["checks"]["lag_p95"]
-    assert "NOBLIVION-192" in got["failed_rules"]["lag_p95"]
+    # A lag miss has no excuse on file: the harness now sets the sync indexer command.
+    assert got["failed_rules"]["lag_p95"] == "no known cause on file"
     assert got["evaluate"]["checks"]["drift_zero"]
     assert got["mix"] == health.MIX and got["speed"] == 20.0
 

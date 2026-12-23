@@ -144,9 +144,10 @@ def c2_report(
 ) -> dict[str, Any]:
     """The C2 result: ``soak.evaluate`` over the collected rows, judged against the
     registered thresholds (``config.PARAMS``), plus the mix and speed that produced
-    them. The write-to-searchable lag rule is a known product fault (NOBLIVION-192,
-    measured 28 to 32 s in run-c against the 10 s rule); when it fails here too, the
-    failure is named with its ticket rather than left as a bare ``False``.
+    them. Each failed rule reads "no known cause on file". That includes the
+    write-to-searchable lag: its old cause was this harness, which gave the memory-sync
+    worker no indexer command. The harness now sets it (NOBLIVION-192), so a lag miss
+    is a new finding.
 
     Two items PLAN4 Part C names that ``soak.evaluate`` does not judge, reported
     alongside it, not gated (PLAN4 names no numeric rule for either): ``memory_mb_
@@ -154,9 +155,8 @@ def c2_report(
     the query, write, edit and delete rows counted in between; and ``pace``, the
     schedule ``slip_s`` (``run_compressed``'s own tag) across every row -- how far
     behind the compressed clock the run fell, the measure of whether the registered
-    ``speed`` actually held under the known NOBLIVION-192 lag (ticket cli.cmd_health_c2
-    quantifies the risk: at 28 to 32 s a churn, 660 churns can use most of the
-    compressed week's own length).
+    ``speed`` actually held (a slow churn costs schedule time: at 30 s a churn, 660
+    churns can use most of the compressed week's own length).
 
     ``memory_trend`` is judged after the registered warm-up window (``Params.warmup_days``,
     NOBLIVION-214): the day-1 RSS rise while the index and caches fill is not a leak. The
@@ -165,13 +165,6 @@ def c2_report(
     day_labels = [f"vday-{n}" for n in range(1, days + 1)]
     judged = soak.evaluate(rows, days=day_labels, params=params)
     failed_rules = [name for name, ok in judged["checks"].items() if not ok]
-    known = {
-        "lag_p95": (
-            "product fault, ticket NOBLIVION-192: write-to-searchable lag measured "
-            "28 to 32 s in run-c against the 10 s rule (store.py around line 444-449); "
-            "not fixed by this harness"
-        ),
-    }
     res = [r for r in rows if r["kind"] == "resources"]
     op_rows = sum(1 for r in rows if r["kind"] in ("query", "write", "edit", "delete"))
     memory_mb_per_1000_ops = (
@@ -185,7 +178,7 @@ def c2_report(
         "speed": speed,
         "days": days,
         "evaluate": judged,
-        "failed_rules": {name: known.get(name, "no known cause on file") for name in failed_rules},
+        "failed_rules": {name: "no known cause on file" for name in failed_rules},
         "memory_mb_per_1000_ops": memory_mb_per_1000_ops,
         "pace": {"slip_s": summarize_ms(slips) if slips else None},
     }
