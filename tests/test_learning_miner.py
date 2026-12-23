@@ -1507,8 +1507,8 @@ def test_lost_or_added_negation(quote, text, words):
 @pytest.mark.parametrize(
     "gates,expected,scores,steps",
     [
-        ([{"A": 0.5}, {"A": 0.9}], "kept", (0.5, 0.9), ["gate_useful", "gate_supported"]),
-        ([{"A": 0.49}], "useful", (0.49, None), ["gate_useful"]),
+        ([{"A": 0.45}, {"A": 0.85}], "kept", (0.45, 0.85), ["gate_useful", "gate_supported"]),
+        ([{"A": 0.44}], "useful", (0.44, None), ["gate_useful"]),
         ([{"A": 1.0}, {"B": 1.0}], "supported", (1.0, 0.0), ["gate_useful", "gate_supported"]),
         ([ProviderError("invalid"), {}], "missing", (None, None), ["gate_useful"] * 2),
     ],
