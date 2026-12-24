@@ -1384,10 +1384,10 @@ def test_standing_preference():
             True,
         ),
         ("tools/absent-script", "Run the setup script.", True),
-        ("tools/phoenix-ready", "phoenix-ready: 'fast gates' is FAILURE", False),
-        ("tools/phoenix-ready <PR> --wait", "tools/phoenix-ready 3769 --wait", False),
+        ("tools/ci-ready", "ci-ready: 'fast gates' is FAILURE", False),
+        ("tools/ci-ready <PR> --wait", "tools/ci-ready 3769 --wait", False),
         ("tools/check_pr_test_plan.py", "check_pr_test_plan: OK", False),
-        ("tools/phoenix-ready <PR> --wait", "tools/phoenix-ready --wait", True),
+        ("tools/ci-ready <PR> --wait", "tools/ci-ready --wait", True),
     ],
 )
 def test_backtick_proof(text, quote, refused):
