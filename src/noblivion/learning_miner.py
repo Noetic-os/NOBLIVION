@@ -63,10 +63,9 @@ READ_PROMPT = UNTRUSTED + (
     "lesson helps.\n"
     "scope is general only when the user's rule holds for every project, else project.\n"
     "Only lines with a number can be cited. Rows of the agent have no numbers: they are context.\n"
-    "First fill points: go through all rows from first to last and name each thing that a later "
-    "session\n"
-    "could use, with the number of its line. Take points from every part of the text, not only "
-    "the start.\n"
+    "First fill points: go through all rows from first to last and give the number of each line "
+    "with a thing\n"
+    "that a later session could use. Take points from every part of the text, not only the start.\n"
     "Then write lessons for the points that fit the rules above. lessons can be empty when no "
     "point fits."
 )
@@ -188,7 +187,7 @@ NUMBER = {"type": "integer"}
 YES_NO = _enum(("yes", "no"))
 READ_SCHEMA = _schema_object(
     {
-        "points": _array(_schema_object({"line": NUMBER, "point": _text(120)}), 20, 1),
+        "points": _array(NUMBER, 20, 1),
         "lessons": _array(
             _schema_object(
                 {
@@ -1559,11 +1558,9 @@ class Miner:
             for answer, lookup in self.read(batch):
                 points = answer.get("points")
                 if isinstance(points, list):
-                    for point in points:
-                        if isinstance(point, dict) and not unsafe(point):
-                            number = point.get("line")
-                            if type(number) is int and number in lookup:
-                                picked.add(lookup[number].row.number)
+                    for number in points:
+                        if type(number) is int and number in lookup:
+                            picked.add(lookup[number].row.number)
                 for raw in answer["lessons"]:
                     distilled += 1
                     lesson, reason = validate_lesson(raw, lookup, shifts)
