@@ -81,7 +81,8 @@ class Fake:
     def letters(self, messages, letters, *, timeout, reasoning_effort=None):
         assert timeout == 300 and reasoning_effort == "none"
         self.gate_requests.append(messages)
-        answer = next(self.gates) if self.gates is not None else {"A": 1.0}
+        # Unsure by default, so that the written check runs too.
+        answer = next(self.gates) if self.gates is not None else {"A": 0.88}
         if isinstance(answer, Exception):
             raise answer
         return LetterResponse(answer, 100, {"completion_tokens": 1})
@@ -1541,9 +1542,9 @@ def test_judge_verdict(fields, reason, harness):
     assert miner.rejected == {"check_missing": 1}
     assert miner.check_results[lesson["id"]] == {
         "outcome": "missing",
-        "gate_useful": 1.0,
-        "gate_supported": 1.0,
-        "gate_added": 1.0,
+        "gate_useful": 0.88,
+        "gate_supported": 0.88,
+        "gate_added": 0.88,
     }
     assert [call["step"] for call in miner.calls] == [
         "gate_useful",
@@ -1613,6 +1614,14 @@ def test_one_token_gate(gates, expected, scores, steps):
     payload = json.loads(fake.gate_requests[0][1]["content"])
     assert list(payload) == ["title", "when", "lesson", "category", "quotes"]
     assert payload["quotes"] == [{"role": "human user", "quote": RULE}]
+
+
+@pytest.mark.parametrize("added,steps", [(0.9, ["judge"]), (0.89, ["check", "judge"])])
+def test_sure_gates_skip_the_written_check(added, steps):
+    answers = [yes, judge] if "check" in steps else [judge]
+    miner = Miner(Fake(*answers, gates=[{"A": 0.5}, {"A": 0.9}, {"A": added}]))
+    assert len(miner.check([valid_lesson()])) == 1
+    assert [call["step"] for call in miner.calls] == GATE_STEPS + steps
 
 
 def test_added_statement_is_cut():

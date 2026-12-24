@@ -23,6 +23,7 @@ from .learning_miner_gate import (
     ADDED_PROMPT,
     SUPPORTED_LIMIT,
     SUPPORTED_PROMPT,
+    SURE_LIMIT,
     USEFUL_LIMIT,
     USEFUL_PROMPT,
 )
@@ -1403,7 +1404,14 @@ class Miner:
         steps = ("gate_useful", "gate_supported", "gate_added")
         scores = {lesson["id"]: dict.fromkeys(steps) for lesson in lessons}
         passing = self.gate([x for x in lessons if x["id"] not in found], scores, found)
-        found.update(self.ask_checks(passing))
+        unsure = []
+        for lesson in passing:
+            sure = [scores[lesson["id"]][step] for step in steps[1:]]
+            if None in sure or min(sure) < SURE_LIMIT:
+                unsure.append(lesson)
+            else:
+                found[lesson["id"]] = {**dict.fromkeys(CHECKS, "yes"), "reason": "gates sure"}
+        found.update(self.ask_checks(unsure))
         ids = {lesson["id"] for lesson in lessons}
         again = []
         for index, lesson in enumerate(lessons):
