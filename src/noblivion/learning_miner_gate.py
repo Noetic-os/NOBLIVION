@@ -8,8 +8,8 @@
 USEFUL_LIMIT = 0.45
 SUPPORTED_LIMIT = 0.85
 ADDED_LIMIT = 0.5
-# At or above this score in both quote questions the written check is skipped. In 295 passed lessons
-# of three runs it found three real faults, all with a score below 0.9, at a tenth of the time.
+# At or above this score in both quote questions the written check is skipped. In 362 passed lessons
+# of three runs it found about three real faults, all below 0.9, at a tenth of the time.
 SURE_LIMIT = 0.9
 
 USEFUL_PROMPT = (

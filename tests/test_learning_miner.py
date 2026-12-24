@@ -109,7 +109,7 @@ class Fake:
 
 
 def read(*lessons):
-    return {"points": [1], "lessons": list(lessons)}
+    return {"points": [{"line": 1, "point": "setup"}], "lessons": list(lessons)}
 
 
 def questions(payload, schema):
