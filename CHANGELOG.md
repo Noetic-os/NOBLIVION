@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+## 0.1.58 - 2026-12-26
+
 - The offline miner checks one lesson per request, rejects one-message preferences, code-only proof, pasted user text and unquoted numbers, and drops claims that the check marks as unquoted (NOBLIVION-295). It also checks standing rules, quoted commands, comments, sentence boundaries and negation. A second request checks for contradictions and lasting use. A one-token gate checks usefulness and support before these requests.
 
 - The offline miner compares lessons without thinking, copies both statements, and uses code to choose the action (NOBLIVION-295).
