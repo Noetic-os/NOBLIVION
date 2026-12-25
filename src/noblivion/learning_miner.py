@@ -18,6 +18,15 @@ from .learning_extract import (
     contains_injection,
     source_date,
 )
+from .learning_miner_gate import (
+    ADDED_LIMIT,
+    ADDED_PROMPT,
+    SUPPORTED_LIMIT,
+    SUPPORTED_PROMPT,
+    SURE_LIMIT,
+    USEFUL_LIMIT,
+    USEFUL_PROMPT,
+)
 from .learning_nearest import nearest_targets
 from .learning_worker import ProviderError, unsafe_request
 from .miner import HARNESS_PREFIXES, is_harness_turn
@@ -54,10 +63,10 @@ READ_PROMPT = UNTRUSTED + (
     "lesson helps.\n"
     "scope is general only when the user's rule holds for every project, else project.\n"
     "Only lines with a number can be cited. Rows of the agent have no numbers: they are context.\n"
-    "First fill points: go through all rows from first to last and name each thing that a later "
-    "session\n"
-    "could use, with the number of its line. Take points from every part of the text, not only "
-    "the start.\n"
+    "First fill points: go through all rows from first to last and give the number of each line "
+    "with a thing\n"
+    "that a later session could use, and name the thing in two to five words. Take points from "
+    "every part of the text, not only the start.\n"
     "Then write lessons for the points that fit the rules above. lessons can be empty when no "
     "point fits."
 )
@@ -81,7 +90,11 @@ CHECK_PROMPT = UNTRUSTED + (
     "kept. A behaviour that can happen again is lasting, also when it was seen only once. no "
     "for a state seen at one moment: a count, a size, an outage, the status or id of one run,"
     " pull\n"
-    "request, job, branch or session.\n"
+    "request, job, branch or session. Also no for an open remark of a code review, for an option "
+    "or\n"
+    "plan that nobody has decided, for the log of what an agent did once, for the result of one "
+    "test on\n"
+    "one day, and for the path of a file that one session wrote for itself.\n"
     "useful: yes when it can save a later session a mistake, a search or a question. A limit,"
     " a side effect, a\n"
     "refusal, an access path and an unexpected behaviour are useful. no for progress of "
@@ -89,6 +102,34 @@ CHECK_PROMPT = UNTRUSTED + (
     "everybody knows, and for a result that matters only once. That the fact can\n"
     "also be read in a file, a log or a setting is no reason for no: the lesson saves the "
     "search."
+)
+JUDGE_PROMPT = UNTRUSTED + (
+    "Compare the lesson with its quotes. Decide one thing only: does the lesson say the "
+    "opposite of a quote?\n"
+    "lesson_says: the main claim of the lesson in at most 20 words. Keep each 'not', "
+    "'never', 'no', 'only' and 'false'. 'It is false that X' claims that X is not so.\n"
+    "quotes_say: what the quotes say about the same point in at most 20 words. Keep each "
+    "'not', 'never', 'no', 'only' and 'false'.\n"
+    "opposite: yes when lesson_says and quotes_say cannot both be true, or when one other "
+    "sentence of the lesson has a 'not' that the quotes do not have, or lost a 'not' that "
+    "the quotes have. no when the lesson only leaves out a detail, uses other words, or "
+    "says something that the quotes do not mention.\n"
+    "Then say what kind of statement the lesson is. A later session, weeks from now, may "
+    "get it without any other text.\n"
+    "kind: choose one.\n"
+    "behaviour: how a named system, tool, file, gate or command works, fails or refuses, "
+    "each time.\n"
+    "method: how to do or repair something, that will be needed again.\n"
+    "rule: a rule, wish or decision of a person that stays in force.\n"
+    "place: where something is kept, or how to reach it.\n"
+    "status: what was true on one day: what is live, set, open, a member, a count, a "
+    "version, or what one change did.\n"
+    "remark: a fault or a missing test in one piece of code that somebody should repair.\n"
+    "message: repeats the success message, help text or tool list that every session sees "
+    "anyway.\n"
+    "log: what one session, agent or task did or saw once.\n"
+    "new_action: what the later session does differently because of the lesson, in at most"
+    " 12 words. Leave it empty when nothing changes."
 )
 QUESTIONS_PROMPT = (
     UNTRUSTED
@@ -147,7 +188,7 @@ NUMBER = {"type": "integer"}
 YES_NO = _enum(("yes", "no"))
 READ_SCHEMA = _schema_object(
     {
-        "points": _array(_schema_object({"line": NUMBER, "point": _text(120)}), 20, 1),
+        "points": _array(_schema_object({"line": NUMBER, "point": _text(40)}), 12, 1),
         "lessons": _array(
             _schema_object(
                 {
@@ -157,7 +198,7 @@ READ_SCHEMA = _schema_object(
                     **FIELDS,
                 }
             ),
-            12,
+            8,
         ),
     }
 )
@@ -177,6 +218,25 @@ CHECK_SCHEMA = _schema_object(
                 }
             ),
             6,
+            1,
+        )
+    }
+)
+JUDGE_KINDS = ("behaviour", "method", "rule", "place", "status", "remark", "message", "log")
+JUDGE_SCHEMA = _schema_object(
+    {
+        "checks": _array(
+            _schema_object(
+                {
+                    "id": _text(8),
+                    "lesson_says": _text(200),
+                    "quotes_say": _text(200),
+                    "opposite": YES_NO,
+                    "kind": _enum(JUDGE_KINDS),
+                    "new_action": _text(120),
+                }
+            ),
+            1,
             1,
         )
     }
@@ -270,14 +330,22 @@ _TAGS += [
     "hook_prompt",
     "skill-format",
     "side-sessions-event",
+    "pasted_content",
 ]
 # The host stores skill and command texts, summaries of older sessions and pastes as
 # user rows, cut into parts without a mark. They are long; what a person types is short.
 HUMAN_LIMIT = 2000
 # A longer tool output or assistant text becomes several rows, so that each step sees all of it.
 ROW_LIMIT = 3000
-# A number on its own. A digit inside a name, a path or a ticket key is not one.
+# Preserve the check for standalone numbers, including compound numbers.
 _NUMBER = re.compile(r"(?<![\w./:#-])\d+(?:[.:]\d+)*(?![\w/-])")
+_PATH = re.compile(r"[~\w.-]*/[\w./-]+\w|\b[\w-]+\.(?:py|sh|md|json|ya?ml|sql|toml|ts|js|conf)\b")
+_OPTION = re.compile(r"""(?<![\w`)-])(--?[A-Za-z][\w-]*)(?:[ =](['"]))?""")
+_CODE = re.compile(
+    r"^\s*(\d+[:-]\s*)?[+-]?\s*(return\b|def |async def |class |if .*:|elif |else:|"
+    r"for .*:|import |from \w[\w.]* import|raise |assert |await |[A-Z_a-z.]+ = |"
+    r'[A-Z_a-z.]+\(|@|"\w+":)'
+)
 _TAG = re.compile(
     r"<(?P<close>/)?(?P<tag>(?:" + "|".join(map(re.escape, _TAGS)) + r")[\w-]*)(?:\s[^>]*|)>", re.I
 )
@@ -536,6 +604,63 @@ def cited_lines(ranges, lookup):
     return sorted(numbers)
 
 
+def widen_proof(row, start, end):
+    """Complete the sentences at the edges of a cited group within its visible span."""
+    text = row.source["content"]
+    left, right = next((a, b) for a, b in row.spans if a <= start <= end <= b)
+    breaks = r"\n|\\n|\Z" if row.tool_output else r"\n|\Z"
+    line_start = left
+    for mark in re.finditer(breaks, text[left:right]):
+        line_end = left + mark.start()
+        if line_start < start < line_end or line_start < end < line_end:
+            ends = [
+                line_start + m.end()
+                for m in re.finditer(r"[.!?](?=\s|$)", text[line_start:line_end])
+            ]
+            if line_start < start < line_end:
+                boundary = max((i for i in ends if i <= start), default=line_start)
+                while boundary < start and text[boundary].isspace():
+                    boundary += 1
+                if start - boundary <= LINE_LIMIT:
+                    start = boundary
+                else:
+                    limit = start - LINE_LIMIT
+                    start = next(
+                        (i + 1 for i in range(limit - 1, start) if text[i].isspace()), limit
+                    )
+            if line_start < end < line_end:
+                # The next sentence can hold the proof too, so go as far as the limit allows.
+                limit = end + LINE_LIMIT
+                if line_end <= limit:
+                    end = line_end
+                else:
+                    end = max(
+                        (i for i in ends if end < i <= limit),
+                        default=next(
+                            (i for i in range(limit, end, -1) if text[i].isspace()), limit
+                        ),
+                    )
+        line_start = left + mark.end()
+    return row, start, end
+
+
+def merge_proof(groups):
+    """Merge touching or overlapping groups in the same visible span."""
+    merged = []
+    for row, start, end in sorted(groups, key=lambda group: (group[0].number, group[1])):
+        if merged:
+            other, a, b = merged[-1]
+            if (
+                row is other
+                and start <= b
+                and any(lo <= a <= max(b, end) <= hi for lo, hi in row.spans)
+            ):
+                merged[-1] = (row, a, max(b, end))
+                continue
+        merged.append((row, start, end))
+    return merged
+
+
 def proof_lines(numbers, lookup):
     """Merge consecutive lines within one visible source span."""
     groups = []
@@ -554,7 +679,7 @@ def proof_lines(numbers, lookup):
                 continue
         groups.append((line.row, line.start, line.end))
         previous = number
-    return groups
+    return merge_proof(widen_proof(*group) for group in groups)
 
 
 def invalid_text(fields):
@@ -586,13 +711,91 @@ def valid_questions(lesson, questions):
     )
 
 
+_NEGATIONS = {"not", "no", "never", "cannot", "without", "nor", "none", "false", "neither"}
+
+
+def plain_words(text):
+    text = text.lower().replace("’", "'")
+    text = re.sub(r"\bcan't\b|\bcannot\b", "can not", text)
+    text = re.sub(r"n't\b", " not", text)
+    return re.findall(r"[a-z0-9_]+", text)
+
+
+def opposite_words(quotes, lesson):
+    """Return words of the lesson that a quote has with a "not" more or less, or None."""
+    q, t = plain_words(quotes), plain_words(lesson)
+    g3 = set(zip(q, q[1:], q[2:], strict=False))
+    g4 = set(zip(q, q[1:], q[2:], q[3:], strict=False))
+    for a, b, c in zip(t, t[1:], t[2:], strict=False):
+        if (
+            not (_NEGATIONS & {a, b, c})
+            and (a, b, c) not in g3
+            and any((a, n, b, c) in g4 or (a, b, n, c) in g4 for n in _NEGATIONS)
+        ):
+            return " ".join((a, b, c))
+    for run in zip(t, t[1:], t[2:], t[3:], strict=False):
+        if (
+            run not in g4
+            and sum(word in _NEGATIONS for word in run) == 1
+            and (run[1] in _NEGATIONS or run[2] in _NEGATIONS)
+            and tuple(word for word in run if word not in _NEGATIONS) in g3
+        ):
+            return " ".join(run)
+    return None
+
+
+def squeezed(text):
+    """Drop white space and escape signs, which tool output adds to a command."""
+    return re.sub(r"[\s\\]+", "", text)
+
+
+def shown(text, compact):
+    """Check literal text, placeholders and file stems against the quotes."""
+    start = 0
+    # A plain ordered search: a regular expression can take minutes with many placeholders.
+    for index, part in enumerate(re.split(r"<[^<>]+>", squeezed(text))):
+        at = compact.find(part, start + bool(index))
+        if at < 0:
+            break
+        start = at + len(part)
+    else:
+        return True
+    if ("/" in text or "." in text) and re.fullmatch(r"[\w./-]+", text):
+        stem = text.rsplit("/", 1)[-1].rsplit(".", 1)[0].replace("-", "_")
+        return bool(stem and stem in compact.replace("-", "_"))
+    return False
+
+
 def unquoted_claim(lesson):
-    """Name a number that code can see is in no quote, or None."""
-    quotes = "\n".join(quote["quote"] for quote in lesson["quotes"]).replace(",", "")
+    """Name a claim that code can see is unsupported, or None."""
+    proof = "\n".join(quote["quote"] for quote in lesson["quotes"])
+    quotes = proof.replace(",", "")
+    digits = set(re.findall(r"\d+", quotes))
     for key in ("title", "when", "lesson"):
-        for number in _NUMBER.findall(lesson[key].replace(",", "")):
+        text = lesson[key].replace(",", "")
+        for number in _NUMBER.findall(text):
             if not re.search(rf"(?<!\d){re.escape(number)}(?!\d)", quotes):
                 return f"No quote shows the number {number} in {key}."
+        for number in re.findall(r"\d+", text):
+            if number not in digits:
+                return f"No quote shows the number {number} in {key}."
+    compact = squeezed(proof)
+    for key in ("title", "when", "lesson"):
+        for text in _PATH.findall(lesson[key]):
+            if not shown(text, compact):
+                return f"No quote shows the text {text} in {key}."
+        for match in _OPTION.finditer(lesson[key].replace("\\", "")):
+            name, mark = match.groups()
+            if name not in compact or (
+                mark and not re.search(rf"{re.escape(name)}=?{re.escape(mark)}", compact)
+            ):
+                return f"No quote shows the text {match[0]} in {key}."
+        for text in re.findall(r"`([^`]+)`", lesson[key]):
+            if not shown(text, compact):
+                return f"No quote shows the text {text} in {key}."
+    opposite = opposite_words(proof, lesson["lesson"])
+    if opposite:
+        return f"A quote has the opposite of: {opposite}."
     return None
 
 
@@ -634,6 +837,60 @@ def shift_lines(numbers, fields, lookup):
     )
     best = max(offsets, key=lambda offset: (score(offset), -abs(offset)))
     return [n + best for n in numbers] if score(best) > 1.7 * now else numbers
+
+
+def repair_paths(fields, quotes, lookup):
+    """Add the nearest visible line that shows a missing path."""
+    repaired = False
+    for key in ("title", "when", "lesson"):
+        for path in _PATH.findall(fields[key]):
+            if len(quotes) >= 6:
+                return repaired
+            if shown(path, squeezed("\n".join(ref["quote"] for ref in quotes))):
+                continue
+            cited = [
+                (n, ref["source_id"])
+                for n, line in lookup.items()
+                for ref in quotes
+                if line.row.source["id"] == ref["source_id"]
+                and ref["start"] <= line.start < line.end <= ref["end"]
+            ]
+            candidates = []
+            for n, line in lookup.items():
+                distances = [
+                    abs(n - other) for other, ident in cited if ident == line.row.source["id"]
+                ]
+                if not distances:
+                    continue
+                if squeezed(path) in squeezed(line.row.source["content"][line.start : line.end]):
+                    proof = evidence(*widen_proof(line.row, line.start, line.end))
+                    if proof:
+                        candidates.append((min(distances), n, proof))
+            if candidates:
+                _, n, proof = min(candidates)
+                row = lookup[n].row
+                start, end = proof["start"], proof["end"]
+                overlapping = [
+                    i
+                    for i, ref in enumerate(quotes)
+                    if ref["source_id"] == proof["source_id"]
+                    and ref["start"] <= end
+                    and start <= ref["end"]
+                    and any(
+                        a <= min(start, ref["start"]) <= max(end, ref["end"]) <= b
+                        for a, b in row.spans
+                    )
+                ]
+                if overlapping:
+                    start = min(start, *(quotes[i]["start"] for i in overlapping))
+                    end = max(end, *(quotes[i]["end"] for i in overlapping))
+                    quotes[overlapping[0]] = evidence(row, start, end)
+                    for i in reversed(overlapping[1:]):
+                        del quotes[i]
+                else:
+                    quotes.append(proof)
+                repaired = True
+    return repaired
 
 
 def validate_lesson(raw, lookup, counts=None):
@@ -678,8 +935,43 @@ def validate_lesson(raw, lookup, counts=None):
         "human user" not in roles
     ):
         return None, "human_proof_required"
+    if (
+        category == "preference"
+        and len({ref["sha256"] for ref in quotes if ref["role"] == "human user"}) < 2
+    ):
+        return None, "one_message"
+    if category == "preference" and not any(
+        re.search(
+            r"\b(always|never|every|each time|from now on|in (?:the )?future|"
+            r"going forward|whenever|standing|by default|prefer)\b",
+            ref["quote"],
+            re.I,
+        )
+        for ref in quotes
+        if ref["role"] == "human user"
+    ):
+        return None, "no_standing_rule"
+    if roles == {"tool output"}:
+        lines = [line for ref in quotes for line in ref["quote"].splitlines() if line.strip()]
+        if lines and 2 * sum(bool(_CODE.match(line)) for line in lines) >= len(lines):
+            return None, "code_proof"
+        if (
+            lines
+            and all(
+                re.match(r"^\s*(?:\d+[-:\t]\s*)?(?:#|//|/\*|\*|\"\"\"|'''|<!--)", line)
+                for line in lines
+            )
+            and not re.search(
+                r"`|\w[_/]\w|\w\.\w|\d|\b[A-Z]{2,}\b|\b[a-z]+[A-Z]\w|\w-\w+-\w|--\w|'[^']+'",
+                " ".join(fields[key] for key in ("title", "when", "lesson")),
+            )
+        ):
+            return None, "code_proof"
     if category == "fix" and "tool output" not in roles:
         return None, "tool_proof_required"
+    repaired = repair_paths(fields, quotes, lookup)
+    if counts is not None and repaired:
+        counts["path_quoted"] += 1
     if any(contains_injection(quote["quote"]) for quote in quotes):
         return None, "injection"
     lesson = {
@@ -698,6 +990,18 @@ def normalized(text):
     return "".join(char for char in text.lower() if char.isalnum())
 
 
+_STOP_WORDS = set(
+    "that this with from when then than have been into they their there these those "
+    "also such only must will which where".split()
+)
+
+
+def content_words(text):
+    return {
+        word[:5] for word in re.findall(r"[a-z0-9_]{4,}", text.lower()) if word not in _STOP_WORDS
+    }
+
+
 def trim_lesson(lesson, extra):
     """Remove whole unsupported sentences after the first sentence."""
     extra = normalized(extra)
@@ -705,13 +1009,25 @@ def trim_lesson(lesson, extra):
     if not extra or start < 0:
         return None
     end = start + len(extra)
-    parts = re.split(r"(?<=[.!?])\s+", lesson["lesson"])
+    original = lesson["lesson"]
+    masked = re.sub(r"`[^`]+`", lambda match: "x" * len(match[0]), original)
+    borders = list(re.finditer(r"(?<=[.!?])\s+", masked))
+    starts = [0, *(match.end() for match in borders)]
+    ends = [*(match.start() for match in borders), len(original)]
+    parts = [original[a:b] for a, b in zip(starts, ends, strict=True)]
     if start < len(normalized(parts[0])):
         return None
     keep, pos = [], 0
     for part in parts:
         previous, pos = pos, pos + len(normalized(part))
         if pos <= start or previous >= end:
+            if part and not (
+                part[0].isupper()
+                or part[0].isdigit()
+                or part[0] == "`"
+                or original.startswith(part)
+            ):
+                return None
             keep.append(part)
     text = " ".join(keep)
     if len(keep) == len(parts) or len(text) < 40:
@@ -721,8 +1037,34 @@ def trim_lesson(lesson, extra):
     return {**trimmed, "id": lesson_id(trimmed)}
 
 
+_STATEMENT = re.compile(
+    r"""(?<=[.!?])\s+(?=[A-Z0-9`"'/~(])|(?<=;)\s+|,\s+(?=so\s)|,?\s+(?=(?:because|which means)\s)"""
+)
+
+
+def statements(text):
+    """Split a lesson into its sentences and its added causes and results."""
+    masked = re.sub(r"`[^`]+`", lambda match: "`" + "x" * (len(match[0]) - 2) + "`", text)
+    parts, start = [], 0
+    for border in _STATEMENT.finditer(masked):
+        if border.start() - start >= 20 and len(text) - border.end() >= 12:
+            parts.append(text[start : border.start()])
+            start = border.end()
+    return [*parts, text[start:]]
+
+
 def lesson_view(lesson):
     return {key: lesson[key] for key in ("id", "category", "scope", *LIMITS, "questions")}
+
+
+def check_payload(lesson):
+    return [
+        {
+            "id": "L1",
+            **{name: lesson[name] for name in ("title", "when", "lesson", "category")},
+            "quotes": [{"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]],
+        }
+    ]
 
 
 def unique_answer(items, ident):
@@ -876,7 +1218,7 @@ class Miner:
                     retry = False
                 else:
                     metric["outcome"] = "invalid_json"
-                    retry = True
+                    retry = step != "judge"
             metric.update(
                 seconds=time.monotonic() - start,
                 output_tokens=output.get("completion_tokens"),
@@ -889,44 +1231,166 @@ class Miner:
                 break
         return {}
 
+    def gate_score(self, step, prompt, payload):
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ]
+        for _attempt in range(2):
+            metric = {
+                "step": step,
+                "seconds": 0.0,
+                "tokens": None,
+                "output_tokens": None,
+                "thinking_tokens": None,
+            }
+            if unsafe_request(messages):
+                self.calls.append({**metric, "outcome": "unsafe_request"})
+                return None
+            if self.before_call:
+                self.before_call()
+            start = time.monotonic()
+            score = None
+            try:
+                reply = self.provider.letters(
+                    messages, ("A", "B", "C"), timeout=300, reasoning_effort="none"
+                )
+                metric["tokens"] = reply.tokens
+                output = reply.output or {}
+                if reply.content:
+                    score = reply.content.get("A", 0.0)
+                metric["outcome"] = "ok" if score is not None else "invalid"
+            except ProviderError as error:
+                metric.update(outcome=error.reason, tokens=error.tokens)
+                output = error.output or {}
+            except Exception:
+                metric["outcome"] = "provider_error"
+                output = {}
+            metric.update(
+                seconds=time.monotonic() - start,
+                output_tokens=output.get("completion_tokens"),
+                thinking_tokens=output.get("reasoning_tokens"),
+            )
+            self.calls.append(metric)
+            if score is not None:
+                return score
+        return None
+
+    def gate(self, lessons, scores, found):
+        passing = []
+        for lesson in lessons:
+            ident = lesson["id"]
+            payload = check_payload(lesson)[0]
+            del payload["id"]
+            for key, prompt, limit in (
+                ("useful", USEFUL_PROMPT, USEFUL_LIMIT),
+                ("supported", SUPPORTED_PROMPT, SUPPORTED_LIMIT),
+            ):
+                step = "gate_" + key
+                score = self.gate_score(step, prompt, payload)
+                scores[ident][step] = score
+                if score is None:
+                    break
+                if score < limit:
+                    found[ident] = {
+                        **dict.fromkeys(CHECKS, "yes"),
+                        key: "no",
+                        "reason": f"{step}: {score:.2f}",
+                    }
+                    break
+            else:
+                if self.gate_statements(lesson, scores[ident], found):
+                    passing.append(lesson)
+        return passing
+
+    def gate_statements(self, lesson, scores, found):
+        """Ask for each statement, because one added clause hardly moves the whole-lesson score."""
+        quotes = [q["quote"] for q in lesson["quotes"]]
+        for statement in statements(lesson["lesson"]):
+            payload = {"title": lesson["title"], "statement": statement, "quotes": quotes}
+            score = self.gate_score("gate_added", ADDED_PROMPT, payload)
+            if score is None:
+                scores["gate_added"] = None
+                return False
+            scores["gate_added"] = min(score, scores["gate_added"] or 1.0)
+            if score < ADDED_LIMIT:
+                # The rest of the lesson passed so far, so the check may cut this statement.
+                found[lesson["id"]] = {
+                    **dict.fromkeys(CHECKS, "yes"),
+                    "supported": "no",
+                    "proof": quotes[0],
+                    "extra": statement,
+                    "reason": f"gate_added: {score:.2f} | {statement}",
+                }
+                return False
+        return True
+
     def ask_checks(self, lessons):
         """Return the usable check answers by lesson id. Ask once more for missing ones."""
         found = {}
         for _attempt in range(2):
-            missing = [lesson for lesson in lessons if lesson["id"] not in found]
-            for offset in range(0, len(missing), 6):
-                batch = {f"L{i}": item for i, item in enumerate(missing[offset : offset + 6], 1)}
-                payload = [
-                    {
-                        "id": key,
-                        **{name: lesson[name] for name in ("title", "when", "lesson", "category")},
-                        "quotes": [
-                            {"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]
-                        ],
-                    }
-                    for key, lesson in batch.items()
-                ]
+            for lesson in lessons:
+                if lesson["id"] in found:
+                    continue
+                # One lesson per request: with others beside it the model mixes up their quotes.
+                payload = check_payload(lesson)
                 answers = self.call("check", CHECK_PROMPT, payload, CHECK_SCHEMA, "checks")
-                for key, lesson in batch.items():
-                    answer = unique_answer(answers.get("checks", []), key)
-                    if all(answer.get(name) in ("yes", "no") for name in CHECKS) and all(
-                        isinstance(answer.get(name), str) for name in ("proof", "extra", "need")
+                answer = unique_answer(answers.get("checks", []), "L1")
+                if all(answer.get(name) in ("yes", "no") for name in CHECKS) and all(
+                    isinstance(answer.get(name), str) for name in ("proof", "extra", "need")
+                ):
+                    extra = normalized(answer["extra"])
+                    quotes = " ".join(q["quote"] for q in lesson["quotes"])
+                    proof = normalized(quotes)
+                    if (
+                        answer["supported"] == "no"
+                        and answer["proof"].strip()
+                        and len(extra) >= 12
+                        and extra in proof
                     ):
-                        extra = normalized(answer["extra"])
-                        if (
-                            answer["supported"] == "no"
-                            and answer["proof"].strip()
-                            and len(extra) >= 12
-                            and extra in normalized(" ".join(q["quote"] for q in lesson["quotes"]))
-                        ):
-                            answer["supported"] = "yes"
-                        found[lesson["id"]] = {
-                            **answer,
-                            "reason": " | ".join(
-                                answer[name] for name in ("proof", "extra", "need")
-                            ),
-                        }
+                        answer["supported"] = "yes"
+                    elif (
+                        answer["supported"] == "yes"
+                        and len(extra) >= 4
+                        and extra
+                        in normalized(" ".join(lesson[k] for k in ("title", "when", "lesson")))
+                        and extra not in proof
+                    ):
+                        words = content_words(answer["extra"])
+                        if 3 * len(words & content_words(quotes)) <= len(words):
+                            answer["supported"] = "no"
+                    found[lesson["id"]] = {
+                        **answer,
+                        "reason": " | ".join(answer[name] for name in ("proof", "extra", "need")),
+                    }
         return found
+
+    def ask_judge(self, lesson, check):
+        for _attempt in range(2):
+            answers = self.call(
+                "judge", JUDGE_PROMPT, check_payload(lesson), JUDGE_SCHEMA, "checks"
+            )
+            answer = unique_answer(answers.get("checks", []), "L1")
+            if (
+                answer.get("opposite") in ("yes", "no")
+                and answer.get("kind") in JUDGE_KINDS
+                and all(
+                    isinstance(answer.get(name), str)
+                    for name in ("lesson_says", "quotes_say", "new_action")
+                )
+            ):
+                if answer["opposite"] == "yes":
+                    check["supported"] = "no"
+                    check["reason"] += f" | {answer['lesson_says']} / {answer['quotes_say']}"
+                kind = answer["kind"]
+                if kind in ("remark", "log", "message"):
+                    check["useful"] = "no"
+                    check["reason"] += f" | {kind}"
+                elif kind == "status" and not answer["new_action"].strip():
+                    check["lasting"] = "no"
+                    check["reason"] += f" | {kind}"
+                return check
+        return None
 
     def check(self, lessons):
         """Check lessons and replace trimmed entries in the input list."""
@@ -937,7 +1401,17 @@ class Miner:
             if claim:
                 found[lesson["id"]] = {**dict.fromkeys(CHECKS, "yes"), "supported": "no"}
                 found[lesson["id"]]["reason"] = " | " + claim + " | "
-        found.update(self.ask_checks([x for x in lessons if x["id"] not in found]))
+        steps = ("gate_useful", "gate_supported", "gate_added")
+        scores = {lesson["id"]: dict.fromkeys(steps) for lesson in lessons}
+        passing = self.gate([x for x in lessons if x["id"] not in found], scores, found)
+        unsure = []
+        for lesson in passing:
+            sure = [scores[lesson["id"]][step] for step in steps[1:]]
+            if None in sure or min(sure) < SURE_LIMIT:
+                unsure.append(lesson)
+            else:
+                found[lesson["id"]] = {**dict.fromkeys(CHECKS, "yes"), "reason": "gates sure"}
+        found.update(self.ask_checks(unsure))
         ids = {lesson["id"] for lesson in lessons}
         again = []
         for index, lesson in enumerate(lessons):
@@ -951,16 +1425,20 @@ class Miner:
             lessons[index] = trimmed
             again.append(trimmed)
         self.trimmed += len(again)
-        found.update(self.ask_checks(again))
+        scores.update({lesson["id"]: dict.fromkeys(steps) for lesson in again})
+        found.update(self.ask_checks(self.gate(again, scores, found)))
         for lesson in lessons:
             answer = found.get(lesson["id"])
+            if answer is not None and all(answer[key] == "yes" for key in CHECKS):
+                answer = self.ask_judge(lesson, answer)
             if answer is None:
-                self.check_results[lesson["id"]] = {"outcome": "missing"}
+                self.check_results[lesson["id"]] = {**scores[lesson["id"]], "outcome": "missing"}
                 self.rejected["check_missing"] += 1
                 continue
             reasons = [key for key in CHECKS if answer[key] == "no"]
             self.check_results[lesson["id"]] = {
                 **{key: answer[key] for key in CHECKS},
+                **scores[lesson["id"]],
                 "reason": answer["reason"],
                 "outcome": "rejected" if reasons else "kept",
             }
@@ -1136,6 +1614,7 @@ class Miner:
             "calls": self.calls,
             "distilled": distilled,
             "shifted": shifts["shifted"],
+            "path_quoted": shifts["path_quoted"],
             "trimmed": self.trimmed,
             "rejected": dict(self.rejected),
             "kept": kept,

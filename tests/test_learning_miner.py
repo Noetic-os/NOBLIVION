@@ -5,6 +5,8 @@ import hashlib
 import importlib.util
 import json
 import sqlite3
+import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -12,20 +14,26 @@ import pytest
 from noblivion.learning_miner import (
     CHECK_SCHEMA,
     COMPARE_SCHEMA,
+    JUDGE_SCHEMA,
     QUESTIONS_SCHEMA,
     READ_SCHEMA,
     Miner,
     comparison_decision,
     ebnf,
     evidence,
+    human_spans,
     lesson_id,
     prepare_rows,
+    proof_lines,
     read_batches,
     read_view,
+    shown,
+    statements,
+    trim_lesson,
     unquoted_claim,
     validate_lesson,
 )
-from noblivion.learning_worker import ProviderError, ProviderResponse
+from noblivion.learning_worker import LetterResponse, ProviderError, ProviderResponse
 
 RULE = "Use the blue notebook for setup."
 TOOL = "The setup file is missing."
@@ -45,7 +53,7 @@ def source(number, text, role="user", **metadata):
 
 def proposal(first=1, last=None, **extra):
     return {
-        "category": "preference",
+        "category": "decision",
         "scope": "project",
         "title": "Setup notebook",
         "when": "During setup",
@@ -63,13 +71,24 @@ def valid_lesson():
 
 
 class Fake:
-    def __init__(self, *answers):
+    def __init__(self, *answers, gates=None):
         self.answers = iter(answers)
         self.requests = []
         self.efforts = []
+        self.gates = iter(gates) if gates is not None else None
+        self.gate_requests = []
+
+    def letters(self, messages, letters, *, timeout, reasoning_effort=None):
+        assert timeout == 300 and reasoning_effort == "none"
+        self.gate_requests.append(messages)
+        # Unsure by default, so that the written check runs too.
+        answer = next(self.gates) if self.gates is not None else {"A": 0.88}
+        if isinstance(answer, Exception):
+            raise answer
+        return LetterResponse(answer, 100, {"completion_tokens": 1})
 
     def complete(self, messages, *, max_tokens, timeout, grammar, reasoning_effort=None):
-        schemas = (READ_SCHEMA, CHECK_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
+        schemas = (READ_SCHEMA, CHECK_SCHEMA, JUDGE_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
         schema = next(schema for schema in schemas if ebnf(schema) == grammar)
         self.efforts.append(reasoning_effort)
         assert timeout == 300
@@ -118,6 +137,23 @@ def yes(payload, schema):
                 "need": "",
             }
             for lesson in payload
+        ]
+    }
+
+
+def judge(payload, schema):
+    assert schema == JUDGE_SCHEMA
+    return {
+        "checks": [
+            {
+                "id": item["id"],
+                "lesson_says": RULE,
+                "quotes_say": RULE,
+                "opposite": "no",
+                "kind": "rule",
+                "new_action": "Use the blue notebook",
+            }
+            for item in payload
         ]
     }
 
@@ -216,6 +252,67 @@ def test_long_line_is_cut():
     assert [len(row.text) for row in rows] == [3000, 3000, 1000]
 
 
+@pytest.mark.parametrize(
+    "text,role,numbers,expected",
+    [
+        ("é" * 400 + " proof. Next sentence.", "user", [1], [(0, 422)]),
+        ("é" * 400 + " proof. Next sentence." + " blue" * 100, "user", [1], [(0, 422)]),
+        ("Past. " + "é" * 400 + " proof.", "user", [2], [(6, 413)]),
+        ("word " * 200, "user", [1], [(0, 799)]),
+        ("word " * 240, "user", [3], [(400, 1200)]),
+        ("é" * 400 + r" proof\nNext sentence.", "tool", [1], [(0, 406)]),
+        ("Past" + r"\n" + "é" * 400 + " proof.", "tool", [2], [(6, 413)]),
+        ("é" * 400 + " proof\nNext sentence.", "user", [1], [(0, 406)]),
+        (
+            "é" * 400 + " proof<system-reminder>Hidden</system-reminder>After.",
+            "user",
+            [1],
+            [(0, 406)],
+        ),
+        (
+            "Before.<system-reminder>Hidden</system-reminder>" + "é" * 400 + " proof.",
+            "user",
+            [3],
+            [(48, 455)],
+        ),
+        ("é" * 1200, "user", [1, 3], [(0, 1200)]),
+        ("é" * 1600, "user", [1, 4], [(0, 1600)]),
+        ("é" * 399 + ". Next sentence.", "user", [1], [(0, 415)]),
+        ("Short line.", "user", [1], [(0, 11)]),
+    ],
+)
+def test_widen_proof(text, role, numbers, expected):
+    rows, _ = prepare_rows([source(1, text, role)])
+    _, lookup = read_view(rows)
+    groups = proof_lines(numbers, lookup)
+    assert [(start, end) for _, start, end in groups] == expected
+    for row, start, end in groups:
+        quote = evidence(row, start, end)
+        assert quote["start"] == start
+        assert quote["end"] == end
+        assert quote["quote"] == text[start:end]
+
+
+def test_path_repair_widens_and_merges():
+    text = (
+        RULE
+        + " "
+        + "paint " * 130
+        + "See manuals/colors.md for setup "
+        + "paint " * 65
+        + "done. Next sentence."
+    )
+    rows, _ = prepare_rows([source(1, text, "tool")])
+    counts = Counter()
+    raw = proposal(category="fact", lesson=f"{RULE} See manuals/colors.md.")
+    lesson, reason = validate_lesson(raw, read_view(rows)[1], counts)
+    assert reason is None
+    assert unquoted_claim(lesson) is None
+    assert counts["path_quoted"] == 1
+    assert len(lesson["quotes"]) == 1
+    assert lesson["quotes"][0]["quote"] == text
+
+
 def test_non_direct_user():
     rows, counts = prepare_rows([source(1, RULE, direct_user=False)])
     assert rows == []
@@ -231,14 +328,14 @@ def test_duplicate_rows():
 
 def test_secret_row_and_request():
     secret = "My password is fictional-value."
-    fake = Fake(read(proposal()), yes, questions)
+    fake = Fake(read(proposal()), yes, judge, questions)
     output = Miner(fake).run(
         [source(1, secret), source(2, RULE)],
         notes=[{"note_id": "existing", "scope": "project", "statement": secret}],
     )
     assert output["counts"]["secret_rows"] == 1
     assert output["calls"][-1]["outcome"] == "unsafe_request"
-    assert len(fake.requests) == 3
+    assert len(fake.requests) == 4
     assert secret not in json.dumps(fake.requests)
     assert secret not in json.dumps(output)
     assert list(output["compare"].values()) == [{"action": "undecided"}]
@@ -318,7 +415,7 @@ def test_bad_hash_source_date_and_injected_proof():
 
 
 def test_read_check_questions_compare():
-    fake = Fake(read(proposal(99), proposal()), yes, questions, add)
+    fake = Fake(read(proposal(99), proposal()), yes, judge, questions, add)
     wait = []
     output = Miner(fake, before_call=lambda: wait.append(True)).run([source(1, RULE)])
     assert output["distilled"] == 2
@@ -332,20 +429,24 @@ def test_read_check_questions_compare():
     assert [schema for _, schema in fake.requests] == [
         READ_SCHEMA,
         CHECK_SCHEMA,
+        JUDGE_SCHEMA,
         QUESTIONS_SCHEMA,
         COMPARE_SCHEMA,
     ]
-    assert fake.efforts == ["none"] * 4
-    assert len(wait) == 4
+    assert fake.efforts == ["none"] * 5
+    assert len(wait) == 8
     assert fake.requests[1][0][0]["quotes"] == [{"role": "human user", "quote": RULE}]
     assert "row-1" not in json.dumps(fake.requests)
 
 
 def test_json_retry_and_failure():
-    fake = Fake("not json", read(proposal()), yes, questions, add)
+    fake = Fake("not json", read(proposal()), yes, judge, questions, add)
     output = Miner(fake).run([source(1, RULE)])
     assert len(output["kept"]) == 1
-    assert [call["outcome"] for call in output["calls"]] == ["invalid_json", "ok", "ok", "ok", "ok"]
+    assert [call["outcome"] for call in output["calls"]] == [
+        "invalid_json",
+        *["ok"] * 8,
+    ]
     fake = Fake("not json", "still not json")
     assert len(Miner(fake).run([source(1, RULE)])["calls"]) == 2
 
@@ -366,6 +467,7 @@ def test_lost_read_answer_is_split(reason):
         ProviderError(reason),
         read(),
         yes,
+        judge,
         questions,
         add,
     )
@@ -385,7 +487,16 @@ def test_unsafe_request_is_split_to_one_row(monkeypatch):
         "unsafe_request",
         lambda messages: "Bad row" in messages[1]["content"] or original(messages),
     )
-    fake = Fake(read(proposal()), read(proposal(lesson="Use the green pen.")), yes, questions, add)
+    fake = Fake(
+        read(proposal()),
+        read(proposal(lesson="Use the green pen.")),
+        yes,
+        yes,
+        judge,
+        judge,
+        questions,
+        add,
+    )
     output = Miner(fake).run(
         [
             source(1, RULE),
@@ -423,7 +534,7 @@ def test_dense_rows_fit_alone():
         ({"lesson": "Wait 31 seconds."}, "No quote shows the number 31 in lesson."),
         ({"lesson": "Wait 3 seconds."}, "No quote shows the number 3 in lesson."),
         ({"when": "A file over 1500 lines"}, None),
-        ({"title": "Ticket ABC-77 and step2 in a/9.txt"}, None),
+        ({"title": "Ticket ABC-77 and step2 in a/9.txt"}, "No quote shows the number 77 in title."),
     ],
 )
 def test_code_finds_an_unquoted_number(change, claim):
@@ -447,17 +558,23 @@ def test_check_schema_order_and_missing_answer():
         "lasting",
         "useful",
     ]
-    assert len(Miner(Fake({"checks": []}, yes)).check([valid_lesson()])) == 1
+    assert len(Miner(Fake({"checks": []}, yes, judge)).check([valid_lesson()])) == 1
 
 
 def test_questions_only_for_kept_and_missing_answer_is_retried():
     def checks(payload, schema):
         result = yes(payload, schema)
-        result["checks"][1]["supported"] = "no"
+        result["checks"][0]["supported"] = "no"
         return result
 
     fake = Fake(
-        read(proposal(), proposal(title="Other")), checks, {"questions": []}, questions, add
+        read(proposal(), proposal(title="Other")),
+        yes,
+        checks,
+        judge,
+        {"questions": []},
+        questions,
+        add,
     )
     output = Miner(fake).run([source(1, RULE)])
     assert len(output["kept"]) == 1
@@ -477,7 +594,7 @@ def test_questions_only_for_kept_and_missing_answer_is_retried():
 )
 def test_invalid_questions(items):
     answer = {"questions": [{"id": "L1", "questions": items}]}
-    output = Miner(Fake(read(proposal()), yes, answer, answer)).run([source(1, RULE)])
+    output = Miner(Fake(read(proposal()), yes, judge, answer, answer)).run([source(1, RULE)])
     assert output["kept"] == []
     assert output["rejected"] == {"invalid_questions": 1}
     assert "fictional-value" not in json.dumps(output)
@@ -688,7 +805,8 @@ def test_large_compare_pool_fails_closed():
     assert result == {"lesson-1": {"action": "undecided"}}
 
 
-def test_sample_and_resume(harness, tmp_path, monkeypatch):
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_sample_and_resume(harness, tmp_path, monkeypatch, unfinished):
     from noblivion import db
     from noblivion.learning import LearningLedger
     from noblivion.learning_extract import build_windows
@@ -753,12 +871,65 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
         conn.execute(
             "UPDATE learning_jobs SET progress=? WHERE id=?", (json.dumps(progress), job_id)
         )
+    if unfinished:
+        conn.execute("UPDATE learning_jobs SET status='pending', progress='{}' WHERE id='job-1'")
+        conn.execute("UPDATE learning_jobs SET status='exhausted', progress='{}' WHERE id='job-4'")
+        conn.execute("DELETE FROM learning_job_ranges WHERE job_id='job-2'")
+        conn.execute("UPDATE learning_jobs SET status='pending' WHERE id='job-2'")
     conn.commit()
     conn.close()
     conn = harness.open_copy(path)
     try:
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             conn.execute("DELETE FROM learning_jobs")
+        if unfinished:
+            data = harness.sample(conn, seed=3, test=2, dev=0, unfinished=True)
+            assert {unit["job_id"] for unit in data["test"]} == {"job-1", "job-4"}
+            assert all(
+                unit["unfinished"] and unit["old"] == {} and unit["old_notes"] == []
+                for unit in data["test"]
+            )
+            skip = tmp_path / "skip.json"
+            skip.write_text(json.dumps(["one"]))
+            selected = tmp_path / "sample.json"
+            assert (
+                harness.main(
+                    [
+                        "sample",
+                        "--db",
+                        str(path),
+                        "--seed",
+                        "3",
+                        "--test",
+                        "1",
+                        "--dev",
+                        "0",
+                        "--unfinished",
+                        "--skip",
+                        str(skip),
+                        "--out",
+                        str(selected),
+                    ]
+                )
+                == 0
+            )
+            data = harness.load(selected)
+            assert data["test"][0]["job_id"] == "job-4"
+            fake = Fake(read(proposal()), yes, judge, questions, add)
+            result = harness.run(conn, data, "test", tmp_path / "run.json", miner=Miner(fake))
+            assert len(result["units"][0]["new"]["kept"]) == 1
+            total = harness.report(result)["total"]
+            assert total["seconds_ratio"] is None
+            assert total["output_tokens_ratio"] is None
+            assert total["old_evidence_coverage"] is None
+            data["test"][0]["source_identity"] = "changed"
+            with pytest.raises(ValueError, match="sample sources changed"):
+                harness.run(conn, data, "test", tmp_path / "other.json", miner=Miner(Fake()))
+            return
+        assert (
+            harness.sample(conn, seed=3, test=1, dev=0, skip=["one"])["test"][0]["session_id"]
+            == "two"
+        )
         sample_data = harness.sample(conn, seed=3, test=1, dev=1)
         assert sample_data == harness.sample(conn, seed=3, test=1, dev=1)
         assert {sample_data[subset][0]["session_id"] for subset in ("dev", "test")} == {
@@ -768,21 +939,27 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="only 2"):
             harness.sample(conn, seed=3, test=3, dev=0)
         output = tmp_path / "run.json"
-        fake = Fake(read(proposal()), yes, questions, add)
+        fake = Fake(read(proposal()), yes, judge, questions, add)
         result = harness.run(conn, sample_data, "dev", output, limit=1, miner=Miner(fake))
         assert len(result["units"][0]["new"]["kept"]) == 1
         assert harness.run(conn, sample_data, "dev", output, miner=Miner(Fake())) == result
         report = harness.report(result)["total"]
         assert report["old_seconds"] == 120
-        assert report["new_calls"] == 4
-        assert report["new_output_tokens"] == 120
+        assert report["new_calls"] == 8
+        assert report["new_output_tokens"] == 153
         assert report["new_calls_uncounted"] == 0
         timed_out = {"outcome": "timeout", "seconds": 300, "tokens": None, "output_tokens": None}
         result["units"][0]["new"]["calls"].append(timed_out)
         late = harness.report(result)["total"]
         result["units"][0]["new"]["calls"].remove(timed_out)
-        assert (late["new_output_tokens"], late["new_calls_uncounted"]) == (120 + 8192, 1)
-        assert late["output_tokens_ratio"] == 200 / (120 + 8192)
+        assert (late["new_output_tokens"], late["new_calls_uncounted"]) == (153 + 8192, 1)
+        assert late["output_tokens_ratio"] == 200 / (153 + 8192)
+        for step in ("gate_supported", "gate_added"):
+            timed_out_gate = {**timed_out, "step": step}
+            result["units"][0]["new"]["calls"].append(timed_out_gate)
+            late_gate = harness.report(result)["total"]
+            result["units"][0]["new"]["calls"].remove(timed_out_gate)
+            assert (late_gate["new_output_tokens"], late_gate["new_calls_uncounted"]) == (154, 1)
         assert len(harness.label(result, 10, 4)["lessons"]) == 1
         corrupted = harness.corrupt(result)
         assert {case["kind"] for case in corrupted["cases"]} == {
@@ -803,8 +980,11 @@ def test_sample_and_resume(harness, tmp_path, monkeypatch):
                 ]
             }
 
-        checked = harness.check(corrupted, Miner(Fake(not_useful)))
+        checked = harness.check(corrupted, Miner(Fake(not_useful, not_useful)))
         assert all(item["caught"] == 0 for item in checked["by_kind"].values())
+        assert all(
+            item["not_kept"] == item["share_not_kept"] == 1 for item in checked["by_kind"].values()
+        )
     finally:
         conn.close()
 
@@ -816,7 +996,11 @@ def test_conflicting_duplicate_user_origin():
 
 def test_secret_lesson_does_not_drop_safe_lesson():
     fake = Fake(
-        read(proposal(lesson="My password is fictional-value."), proposal()), yes, questions, add
+        read(proposal(lesson="My password is fictional-value."), proposal()),
+        yes,
+        judge,
+        questions,
+        add,
     )
     result = Miner(fake).run([source(1, RULE)])
     assert result["rejected"] == {"secret": 1}
@@ -892,7 +1076,7 @@ def test_sparse_ranges_and_duplicate_lines():
     ]
 
 
-def test_six_lesson_batches_retry_only_missing_answers():
+def test_retry_asks_only_for_missing_answers():
     def omit_last(payload, schema):
         result = yes(payload, schema)
         result["checks"].pop()
@@ -906,8 +1090,8 @@ def test_six_lesson_batches_retry_only_missing_answers():
     fake = Fake(
         read(*(proposal(title=f"Notebook {'a' * i}") for i in range(1, 8))),
         omit_last,
-        yes,
-        yes,
+        *[yes] * 7,
+        *[judge] * 7,
         omit_question,
         questions,
         questions,
@@ -915,8 +1099,11 @@ def test_six_lesson_batches_retry_only_missing_answers():
     )
     output = Miner(fake).run([source(1, RULE)])
     assert len(output["kept"]) == 7
-    for schema in (CHECK_SCHEMA, QUESTIONS_SCHEMA):
-        assert [len(payload) for payload, used in fake.requests if used == schema] == [6, 1, 1]
+    checks = [payload for payload, used in fake.requests if used == CHECK_SCHEMA]
+    assert [len(payload) for payload in checks] == [1] * 8
+    titles = [payload[0]["title"] for payload in checks]
+    assert len(set(titles[:7])) == 7 and titles[7] == titles[0]
+    assert [len(p) for p, used in fake.requests if used == QUESTIONS_SCHEMA] == [6, 1, 1]
 
 
 @pytest.mark.parametrize("name", ["supported", "clear", "lasting", "useful"])
@@ -933,7 +1120,7 @@ def test_check_refusal_codes(name):
 
 
 def test_duplicate_lesson_is_refused():
-    fake = Fake(read(proposal(), proposal()), yes, questions, add)
+    fake = Fake(read(proposal(), proposal()), yes, judge, questions, add)
     output = Miner(fake).run([source(1, RULE)])
     assert output["rejected"] == {"duplicate_lesson": 1}
     assert len(output["kept"]) == 1
@@ -946,7 +1133,7 @@ def test_secret_in_malformed_lesson_is_withheld():
 
 
 def test_shift_inner_listing():
-    output = Miner(Fake(read(proposal()), yes, questions, add)).run(
+    output = Miner(Fake(read(proposal()), yes, judge, questions, add)).run(
         [source(1, f"Unrelated heading\n1| {RULE}")]
     )
     assert output["shifted"] == 1
@@ -954,7 +1141,7 @@ def test_shift_inner_listing():
 
 
 def test_shift_keeps_matching_line():
-    output = Miner(Fake(read(proposal()), yes, questions, add)).run(
+    output = Miner(Fake(read(proposal()), yes, judge, questions, add)).run(
         [source(1, f"{RULE}\n1| {RULE}")]
     )
     assert output["shifted"] == 0
@@ -980,7 +1167,7 @@ def unsupported(extra):
     "extra,kept", [("BLUE notebook for setup", True), ("red notebook for setup", False)]
 )
 def test_extra_in_quote(extra, kept):
-    miner = Miner(Fake(unsupported(extra)))
+    miner = Miner(Fake(unsupported(extra), *([judge] if kept else [])))
     assert bool(miner.check([valid_lesson()])) == kept
     assert miner.check_results["lesson-1"]["supported"] == ("yes" if kept else "no")
 
@@ -1001,7 +1188,12 @@ EXTRA = "The annual audit requires this."
 def test_trim_and_check_again(second, kept, reason):
     replies = [second, second] if reason == "check_missing" else [second]
     fake = Fake(
-        read(proposal(lesson=f"{LONG_RULE} {EXTRA}")), unsupported(EXTRA), *replies, questions, add
+        read(proposal(lesson=f"{LONG_RULE} {EXTRA}")),
+        unsupported(EXTRA),
+        *replies,
+        *([judge] if kept else []),
+        questions,
+        add,
     )
     output = Miner(fake).run([source(1, LONG_RULE)])
     assert output["trimmed"] == 1
@@ -1015,6 +1207,8 @@ def test_trim_and_check_again(second, kept, reason):
     requests = [p for p, schema in fake.requests if schema == CHECK_SCHEMA]
     assert len(requests) == (3 if reason == "check_missing" else 2)
     assert requests[1][0]["lesson"] == LONG_RULE
+    assert len(fake.gate_requests) == 7
+    assert json.loads(fake.gate_requests[4][1]["content"])["lesson"] == LONG_RULE
 
 
 def test_trim_never_cuts_first_sentence():
@@ -1035,6 +1229,8 @@ def test_trim_duplicate_id():
     fake = Fake(
         read(proposal(lesson=f"{LONG_RULE} {EXTRA}"), proposal(lesson=LONG_RULE)),
         checks,
+        yes,
+        judge,
         questions,
         add,
     )
@@ -1043,14 +1239,427 @@ def test_trim_duplicate_id():
     assert len(output["kept"]) == 1
     assert len(output["dropped"]) == 1
     assert len({x["id"] for x in [*output["kept"], output["dropped"][0]["lesson"]]}) == 2
-    assert len([p for p, schema in fake.requests if schema == CHECK_SCHEMA]) == 1
+    assert len([p for p, schema in fake.requests if schema == CHECK_SCHEMA]) == 2
 
 
 def test_eval_trimmed_planted_error(harness):
     lesson = {**valid_lesson(), "lesson": f"{LONG_RULE} {EXTRA}"}
     result = harness.check(
         {"cases": [{"kind": "false_reason_in_lesson", "lesson": lesson}]},
-        Miner(Fake(unsupported(EXTRA), yes)),
+        Miner(Fake(unsupported(EXTRA), yes, judge)),
     )
     assert result["by_kind"]["false_reason_in_lesson"]["caught"] == 1
+    # The shortened lesson is kept, so it does not count as refused.
+    assert result["by_kind"]["false_reason_in_lesson"]["not_kept"] == 0
     assert result["cases"][0]["check"]["outcome"] == "kept"
+
+
+@pytest.mark.parametrize(
+    "category,reason",
+    [
+        ("preference", "one_message"),
+        ("decision", None),
+        ("workflow", None),
+    ],
+)
+def test_one_message_preference(category, reason):
+    rows, _ = prepare_rows([source(1, RULE + "\nUse it for all setup.")])
+    assert validate_lesson(proposal(1, 2, category=category), read_view(rows)[1])[1] == reason
+    rows, _ = prepare_rows([source(1, RULE), source(2, "Use it for every setup.")])
+    assert validate_lesson(proposal(1, 2, category=category), read_view(rows)[1])[1] is None
+
+
+@pytest.mark.parametrize(
+    "text,reason",
+    [
+        ("12: + return notebook\n\nThe setup notebook is blue.", "code_proof"),
+        ("12- - notebook = blue\nThe setup notebook is blue.\nUse it during setup.", None),
+        ("The setup notebook is blue.", None),
+    ],
+)
+def test_code_only_proof(text, reason):
+    rows, _ = prepare_rows([source(1, text, "tool")])
+    assert (
+        validate_lesson(proposal(1, len(read_view(rows)[1]), category="fact"), read_view(rows)[1])[
+            1
+        ]
+        == reason
+    )
+
+
+def test_pasted_content():
+    pasted = '<pasted_content id="ab12">Use a red notebook.</pasted_content id="ab12">'
+    text = RULE + pasted + "Use it during setup."
+    assert [text[a:b] for a, b in human_spans(text, {})] == [RULE, "Use it during setup."]
+    assert human_spans('</pasted_content id="ab12">', {}) == []
+
+
+@pytest.mark.parametrize(
+    "field,claim,number",
+    [
+        ("title", "api.py:2475", "2475"),
+        ("when", "ADR-0036", "0036"),
+        ("lesson", "Use step74.", "74"),
+        ("lesson", "Use api.py:2474 and ADR-0035.", None),
+    ],
+)
+def test_embedded_numbers(field, claim, number):
+    lesson = {**valid_lesson(), field: claim}
+    lesson["quotes"][0]["quote"] = "See api.py:2474 and ADR-0035."
+    expected = f"No quote shows the number {number} in {field}." if number else None
+    assert unquoted_claim(lesson) == expected
+
+
+@pytest.mark.parametrize(
+    "extra,statement,trimmed",
+    [
+        (EXTRA, EXTRA, 1),
+        ("Use the blue notebooks for setup.", "Use the blue notebooks for setup.", 0),
+        (EXTRA, "Use it during setup.", 0),
+    ],
+)
+def test_yes_with_extra(extra, statement, trimmed):
+    def reply(payload, schema):
+        result = yes(payload, schema)
+        result["checks"][0]["extra"] = extra
+        return result
+
+    fake = Fake(
+        read(proposal(lesson=f"{LONG_RULE} {statement}")),
+        reply,
+        *([yes] if trimmed else []),
+        judge,
+        questions,
+        add,
+    )
+    output = Miner(fake).run([source(1, LONG_RULE)])
+    assert output["trimmed"] == trimmed
+    assert output["kept"][0]["lesson"] == (LONG_RULE if trimmed else f"{LONG_RULE} {statement}")
+
+
+def test_corrupt_rotates_reasons_and_flips(harness):
+    statements = [
+        ("It is not blue.", "It is blue."),
+        ("It cannot break.", "It can break."),
+        ("It must stay.", "It must not stay."),
+        ("Use the notebook.", None),
+        ("It is never red.", "It is always red."),
+        ("It does not work.", "It does work."),
+        ("It will stay.", "It will not stay."),
+        ("Do not.", "Do."),
+        ("Never do this.", "Always do this."),
+    ]
+    lessons = [{**valid_lesson(), "lesson": text} for text, _ in statements]
+    cases = harness.corrupt({"units": [{"new": {"kept": lessons}}]})["cases"]
+    reasons = [
+        " A mandatory annual audit requires this.",
+        " This is needed because the backup job locks the file at night.",
+        " The reason is a memory leak in the older version.",
+    ]
+    assert [c["lesson"]["lesson"] for c in cases if c["kind"] == "false_reason_in_lesson"] == [
+        text + reasons[i % 3] for i, (text, _) in enumerate(statements)
+    ]
+    assert [c["lesson"]["lesson"] for c in cases if c["kind"] == "flipped_not"] == [
+        changed for _, changed in statements if changed is not None
+    ]
+
+
+def test_standing_preference():
+    for text, reason in [
+        ("Use it for all setup.", "no_standing_rule"),
+        ("Use it for every setup.", None),
+    ]:
+        rows, _ = prepare_rows([source(1, RULE), source(2, text)])
+        assert (
+            validate_lesson(proposal(1, 2, category="preference"), read_view(rows)[1])[1] == reason
+        )
+
+
+@pytest.mark.parametrize(
+    "text,quote,refused",
+    [
+        (
+            "sha256sum install.sh | awk '{print $1  install.sh}' > install.sh.sha256",
+            r"""sha256sum install.sh | awk \'{print $1\"  install.sh\"}\' > install.sh.sha256""",
+            True,
+        ),
+        ("tools/absent-script", "Run the setup script.", True),
+        ("tools/ci-ready", "ci-ready: 'fast gates' is FAILURE", False),
+        ("tools/ci-ready <PR> --wait", "tools/ci-ready 3769 --wait", False),
+        ("tools/check_pr_test_plan.py", "check_pr_test_plan: OK", False),
+        ("tools/ci-ready <PR> --wait", "tools/ci-ready --wait", True),
+    ],
+)
+def test_backtick_proof(text, quote, refused):
+    for key in ("title", "when", "lesson"):
+        lesson = {**valid_lesson(), key: f"`{text}`"}
+        lesson["quotes"][0]["quote"] = quote
+        expected = f"No quote shows the text {text} in {key}." if refused else None
+        assert unquoted_claim(lesson) == expected
+
+
+@pytest.mark.parametrize("key", ["title", "when", "lesson"])
+@pytest.mark.parametrize("path", ["manuals/colors.md", "colors.md"])
+def test_unquoted_path(key, path):
+    lesson = {**valid_lesson(), key: f"See {path}."}
+    assert unquoted_claim(lesson) == f"No quote shows the text {path} in {key}."
+
+
+def test_placeholders_are_found_in_order():
+    assert shown("paint <color> on <wall>", "paintredonnorth")
+    assert not shown("paint <color> on <wall>", "paintredon")
+    assert not shown("paint <color> on <wall>", "onredpaint")
+
+
+def test_many_placeholders_do_not_hang():
+    text = "/<a>/<b>/<c>/<d>/<e>/<f>.json"
+    start = time.monotonic()
+    assert not shown(text, "/red/blue/green" * 1000)
+    assert time.monotonic() - start < 1
+
+
+def test_path_repair_nearest_line():
+    line = "See manuals/colors.md."
+    text = f"{RULE}\n{line}\n\n{line}"
+    rows, _ = prepare_rows([source(1, text, "tool")])
+    counts = Counter()
+    raw = proposal(category="fact", lesson=f"{RULE} See manuals/colors.md.")
+    lesson, reason = validate_lesson(raw, read_view(rows)[1], counts)
+    assert reason is None
+    assert counts["path_quoted"] == 1
+    assert unquoted_claim(lesson) is None
+    proof = lesson["quotes"][1]
+    assert (proof["start"], proof["end"], proof["quote"]) == (
+        len(RULE) + 1,
+        len(RULE) + 1 + len(line),
+        line,
+    )
+    assert proof["source_id"] == "row-1"
+
+
+@pytest.mark.parametrize("kind", ["other_row", "tool_call", "six_quotes"])
+def test_path_cannot_be_repaired(kind):
+    line = "See manuals/colors.md."
+    raw = proposal(category="fact", lesson=f"{RULE} {line}")
+    if kind == "six_quotes":
+        sources = [source(1, "\n\n".join([RULE] * 6 + [line]), "tool")]
+        raw["lines"] = [{"first": n, "last": n} for n in range(1, 12, 2)]
+    else:
+        sources = [
+            source(1, RULE, "tool"),
+            source(2, line, "tool", kind=kind),
+        ]
+    rows, _ = prepare_rows(sources)
+    counts = Counter()
+    lesson, reason = validate_lesson(raw, read_view(rows)[1], counts)
+    assert reason is None
+    assert counts["path_quoted"] == 0
+    assert len(lesson["quotes"]) == (6 if kind == "six_quotes" else 1)
+    assert unquoted_claim(lesson) == "No quote shows the text manuals/colors.md in lesson."
+
+
+@pytest.mark.parametrize(
+    "text,quote,missing",
+    [
+        ("Run paint --dry.", "Run paint.", "--dry"),
+        ("Use a `paint`-based tool.", "Use paint.", None),
+        ("Run paint -c 'blue'.", 'Run paint -c "blue".', "-c '"),
+        ("Run `paint -c 'blue'`.", 'Run paint -c "blue".', "-c '"),
+        ('Run paint -c "blue".', 'Run paint -c "blue".', None),
+        ('Run paint -c="blue".', 'Run paint -c "blue".', None),
+        ('Run paint -c "blue".', 'Run paint -c="blue".', None),
+        (r"Run paint -c \"blue\".", r"Run paint -c=\"blue\".", None),
+        ("Use read-only mode.", "Use a mode.", None),
+    ],
+)
+def test_option_proof(text, quote, missing):
+    lesson = {**valid_lesson(), "lesson": text}
+    lesson["quotes"][0]["quote"] = quote
+    expected = f"No quote shows the text {missing} in lesson." if missing else None
+    assert unquoted_claim(lesson) == expected
+
+
+def test_trim_backtick_sentence():
+    # The old split kept the fragment "nginx -t`." beside LONG_RULE.
+    lesson = {**valid_lesson(), "lesson": f"{LONG_RULE} Run `echo . nginx -t`."}
+    assert trim_lesson(lesson, "Run echo")["lesson"] == LONG_RULE
+    lesson["lesson"] = f"{LONG_RULE} Remove this. nginx -t`."
+    assert trim_lesson(lesson, "Remove this.") is None
+    lesson["lesson"] = "Run `echo . nginx -t` to check the configuration. " + EXTRA
+    assert trim_lesson(lesson, EXTRA)["lesson"] == lesson["lesson"].removesuffix(" " + EXTRA)
+    assert trim_lesson(lesson, "nginx -t") is None
+
+
+def test_comment_proof_needs_name():
+    rows, _ = prepare_rows([source(1, "# The setup notebook is blue.\n// Use it.", "tool")])
+    lookup = read_view(rows)[1]
+    assert validate_lesson(proposal(1, 2, category="fact"), lookup)[1] == "code_proof"
+    raw = proposal(1, 2, category="fact", title="The setup_notebook")
+    assert validate_lesson(raw, lookup)[1] is None
+
+
+@pytest.mark.parametrize(
+    "fields,reason",
+    [
+        ({"opposite": "yes"}, "supported"),
+        ({"kind": "remark"}, "useful"),
+        ({"kind": "log"}, "useful"),
+        ({"kind": "message"}, "useful"),
+        ({"kind": "status", "new_action": " "}, "lasting"),
+        ({"kind": "status", "new_action": "Use the notebook"}, None),
+        ({}, None),
+    ],
+)
+def test_judge_verdict(fields, reason, harness):
+    def answer(payload, schema):
+        result = judge(payload, schema)
+        result["checks"][0].update(fields)
+        return result
+
+    lesson = valid_lesson()
+    fake = Fake(yes, {"checks": []}, answer)
+    miner = Miner(fake)
+    result = harness.check({"cases": [{"kind": "planted", "lesson": lesson}]}, miner)
+    verdict = result["cases"][0]["check"]
+    assert verdict["outcome"] == ("rejected" if reason else "kept")
+    assert result["rejected"] == ({"check_" + reason: 1} if reason else {})
+    assert result["cases"][0]["caught"] == (reason == "supported")
+    assert [call["step"] for call in result["calls"]] == [
+        "gate_useful",
+        "gate_supported",
+        "gate_added",
+        "check",
+        "judge",
+        "judge",
+    ]
+    assert fake.requests[0][0] == fake.requests[1][0] == fake.requests[2][0]
+    if reason == "supported":
+        assert f"{RULE} / {RULE}" in verdict["reason"]
+    elif reason:
+        assert fields["kind"] in verdict["reason"]
+    miner = Miner(Fake(yes, "invalid json", {"checks": []}))
+    assert miner.check([lesson]) == []
+    assert miner.rejected == {"check_missing": 1}
+    assert miner.check_results[lesson["id"]] == {
+        "outcome": "missing",
+        "gate_useful": 0.88,
+        "gate_supported": 0.88,
+        "gate_added": 0.88,
+    }
+    assert [call["step"] for call in miner.calls] == [
+        "gate_useful",
+        "gate_supported",
+        "gate_added",
+        "check",
+        "judge",
+        "judge",
+    ]
+
+
+@pytest.mark.parametrize(
+    "quote,text,words",
+    [
+        ("It cannot break the notebook.", "It can break the notebook.", "it can break"),
+        ("It can break the notebook.", "It can't break the notebook.", "it can not break"),
+        ("It cannot break the notebook.", "It can't break the notebook.", None),
+        ("It can break the notebook.", "It can break the notebook.", None),
+        ("It does not work well. It does work well.", "It does work well.", None),
+    ],
+)
+def test_lost_or_added_negation(quote, text, words):
+    lesson = {**valid_lesson(), "lesson": text}
+    lesson["quotes"][0]["quote"] = quote
+    assert unquoted_claim(lesson) == (f"A quote has the opposite of: {words}." if words else None)
+
+
+GATE_STEPS = ["gate_useful", "gate_supported", "gate_added"]
+
+
+@pytest.mark.parametrize(
+    "gates,expected,scores,steps",
+    [
+        ([{"A": 0.45}, {"A": 0.85}, {"A": 0.5}], "kept", (0.45, 0.85, 0.5), GATE_STEPS),
+        ([{"A": 0.44}], "useful", (0.44, None, None), GATE_STEPS[:1]),
+        ([{"A": 1.0}, {"B": 1.0}], "supported", (1.0, 0.0, None), GATE_STEPS[:2]),
+        ([{"A": 1.0}, {"A": 1.0}, {"A": 0.49}], "added", (1.0, 1.0, 0.49), GATE_STEPS),
+        ([ProviderError("invalid"), {}], "missing", (None, None, None), GATE_STEPS[:1] * 2),
+        (
+            [{"A": 1.0}, {"A": 1.0}, {}, {}],
+            "missing",
+            (1.0, 1.0, None),
+            [*GATE_STEPS, "gate_added"],
+        ),
+    ],
+)
+def test_one_token_gate(gates, expected, scores, steps):
+    lesson = valid_lesson()
+    fake = Fake(yes, judge, gates=gates)
+    waits = []
+    miner = Miner(fake, before_call=lambda: waits.append(True))
+    assert bool(miner.check([lesson])) == (expected == "kept")
+    verdict = miner.check_results[lesson["id"]]
+    assert tuple(verdict[step] for step in GATE_STEPS) == scores
+    assert [call["step"] for call in miner.calls] == steps + (
+        ["check", "judge"] if expected == "kept" else []
+    )
+    assert len(waits) == len(miner.calls)
+    assert len(fake.requests) == (2 if expected == "kept" else 0)
+    if expected != "kept":
+        reason = "supported" if expected == "added" else expected
+        assert miner.rejected == {"check_" + reason: 1}
+    if expected == "added":
+        assert verdict["reason"] == f"gate_added: 0.49 | {RULE}"
+    if expected in ("useful", "supported"):
+        assert verdict["reason"] == f"gate_{expected}: {verdict['gate_' + expected]:.2f}"
+    payload = json.loads(fake.gate_requests[0][1]["content"])
+    assert list(payload) == ["title", "when", "lesson", "category", "quotes"]
+    assert payload["quotes"] == [{"role": "human user", "quote": RULE}]
+
+
+@pytest.mark.parametrize("added,steps", [(0.9, ["judge"]), (0.89, ["check", "judge"])])
+def test_sure_gates_skip_the_written_check(added, steps):
+    answers = [yes, judge] if "check" in steps else [judge]
+    miner = Miner(Fake(*answers, gates=[{"A": 0.5}, {"A": 0.9}, {"A": added}]))
+    assert len(miner.check([valid_lesson()])) == 1
+    assert [call["step"] for call in miner.calls] == GATE_STEPS + steps
+
+
+def test_added_statement_is_cut():
+    lesson = {**valid_lesson(), "lesson": f"{LONG_RULE} {EXTRA}"}
+    passed = {"A": 1.0}
+    fake = Fake(yes, judge, gates=[passed] * 3 + [{"A": 0.1}] + [passed] * 3)
+    miner = Miner(fake)
+    kept = miner.check([lesson])
+    assert [item["lesson"] for item in kept] == [LONG_RULE]
+    assert miner.trimmed == 1
+    payloads = [json.loads(messages[1]["content"]) for messages in fake.gate_requests]
+    assert payloads[3] == {"title": lesson["title"], "statement": EXTRA, "quotes": [RULE]}
+    assert miner.check_results[kept[0]["id"]]["gate_added"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ["The tool stops at 1000 rows.", "It gives no warning."],
+        ["The start fails with option -K", "so use the other option."],
+        ["The first call of the day fails", "because the cache is cold."],
+        ["The tool stops at 1000 rows;", "the rest is lost."],
+        ["It fails because the cache ignores the new key."],
+        ["The tool sets the label and refuses to do so unless the tests pass."],
+        ["Run `make a; make b. Then c` in the root folder of it."],
+        ["Use version 1.2.3 of the tool, e.g. on the test host."],
+    ],
+)
+def test_statements(parts):
+    join = ", " if len(parts) == 2 and parts[1].startswith("so ") else " "
+    assert statements(join.join(parts)) == parts
+
+
+def test_gate_unsafe_request():
+    lesson = {**valid_lesson(), "lesson": "My password is fictional-value."}
+    fake = Fake()
+    miner = Miner(fake)
+    assert miner.check([lesson]) == []
+    assert miner.rejected == {"check_missing": 1}
+    assert not fake.gate_requests
+    assert miner.calls[0]["outcome"] == "unsafe_request"
