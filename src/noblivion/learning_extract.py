@@ -419,6 +419,11 @@ def contains_injection(text: str) -> bool:
     return bool(_INJECTION.search(text))
 
 
+def is_injected(text: str) -> bool:
+    """Recognize text that tries to give instructions to its reader."""
+    return contains_injection(text) or "<INSTRUCTIONS>" in text
+
+
 def is_quoted_or_injected(text: str, start: int, end: int) -> bool:
     """Refuse obvious quotations, code, imported instructions and markup."""
     prefix = text[:start]
@@ -430,8 +435,7 @@ def is_quoted_or_injected(text: str, start: int, end: int) -> bool:
         or bool(
             re.search(r"(?i)(?:quoted?|said|says|example|document|instructions)\s*:\s*$", prefix)
         )
-        or contains_injection(text)
-        or "<INSTRUCTIONS>" in text
+        or is_injected(text)
     )
 
 
@@ -1050,6 +1054,14 @@ def validate_stored_candidate(candidate: dict, sources: list[dict], existing_not
     """
     lookup = validate_sources(sources)
     proposal = dict(candidate)
+    category = proposal.get("category")
+    if category == "fix":
+        # The model contract has no "fix" (NOBLIVION-296). The rules of a fact apply to it.
+        proposal["category"] = "fact"
+        existing_notes = [
+            dict(note, category="fact") if note.get("category") == "fix" else note
+            for note in existing_notes
+        ]
 
     def citations(references):
         checked = _evidence(references, lookup, trusted=True)
@@ -1063,9 +1075,10 @@ def validate_stored_candidate(candidate: dict, sources: list[dict], existing_not
         proposal["correction"]["current_evidence"] = citations(
             proposal["correction"]["current_evidence"]
         )
-    return validate_response(
+    result = validate_response(
         json.dumps({"version": 1, "candidates": [proposal]}), sources, existing_notes
     )[0]
+    return dict(result, category=category)
 
 
 SEMANTIC_PROMPT = """Compare one candidate memory with EVERY supplied target.

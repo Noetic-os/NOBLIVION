@@ -56,6 +56,14 @@ _IN_RANGE = (
     "AND s.source_client=r.source_client AND s.seq BETWEEN r.first_seq AND r.last_seq"
 )
 
+# The date and the number of the newest eligible source of a job. ``seq>0`` lets SQLite
+# use the index learning_sources_seq: one search for each job.
+NEWEST_TEXT = (
+    "SELECT julianday(s.observed_at),s.seq FROM learning_job_ranges r "
+    "JOIN learning_sources s ON " + _IN_RANGE + " AND s.seq>0 "
+    "WHERE r.job_id=? AND s.status='eligible' ORDER BY s.seq DESC LIMIT 1"
+)
+
 
 def next_seq(conn, project: str, root: str, session: str, client: str) -> int:
     """The highest sequence number stored for this session and client."""
@@ -155,6 +163,22 @@ def ranged_sources(conn, job_id: str) -> list[Any]:
         "WHERE r.job_id=? AND s.status='eligible' ORDER BY s.seq",
         (job_id,),
     ).fetchall()
+
+
+def newest_text(conn, job_id: str) -> tuple[float, int]:
+    """The date and the sequence number of the job's newest eligible source
+    (NOBLIVION-296). A date that cannot be read counts as the oldest."""
+    row = (
+        conn.execute(NEWEST_TEXT, (job_id,)).fetchone()
+        or conn.execute(
+            "SELECT julianday(s.observed_at),s.seq FROM learning_job_sources j "
+            "JOIN learning_sources s ON s.id=j.source_id "
+            "WHERE j.job_id=? AND s.status='eligible' ORDER BY j.ordinal DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        or (None, 0)
+    )
+    return row[0] or 0.0, row[1]
 
 
 def in_job_range(conn, job_id: str, source_id: str) -> bool:

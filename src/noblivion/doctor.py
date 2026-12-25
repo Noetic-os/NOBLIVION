@@ -156,7 +156,7 @@ ENV_KEYS = {
 
 
 # Expected metadata from the packaged schema. A regression test detects drift.
-_SCHEMA_MANIFEST_VERSION = 8
+_SCHEMA_MANIFEST_VERSION = 9
 _REQUIRED_COLUMNS = {
     "chunk_vectors": frozenset("chunk_id model dim content_hash blob rev".split()),
     "dedup_actions": frozenset(
@@ -240,7 +240,11 @@ _REQUIRED_COLUMNS = {
     "learning_outbox": frozenset(
         "note_id revision operation status attempts last_error updated_at".split()
     ),
-    "learning_revisions": frozenset("note_id revision action snapshot created_at".split()),
+    "learning_revisions": frozenset(
+        (
+            "note_id revision action snapshot created_at applies_when why questions miner job_id"
+        ).split()
+    ),
     "learning_sources": frozenset(
         (
             "id project root session_id source_client role content sha256 observed_at "

@@ -1211,11 +1211,17 @@ class LearningWorker:
         allowed_scopes: set[tuple[str, str]] | None = None,
         embedding=None,
         batch: bool = False,
+        miner: str = "old",
+        memory=None,
     ):
         self.ledger = ledger
         # NOBLIVION-267: policy, not request, so it stays out of WorkerSettings
         # and out of every frozen job configuration.
         self.batch = batch
+        # NOBLIVION-296: policy too, so a started job never fails on a switch.
+        # ``memory`` is the MinerMemory of the caller, which outlives this worker.
+        self.miner = miner
+        self.memory = memory
         self.provider = provider
         self.settings = settings
         self.budget_limits = budget_limits
@@ -1242,6 +1248,8 @@ class LearningWorker:
         finally:
             # A job may run with its frozen reasoning effort (_keep_frozen_effort).
             self.provider = provider
+            if self.memory is not None:
+                self.memory.prune(self.ledger.conn)
 
     def _keep_frozen_effort(self, progress: dict) -> bool:
         """Run a started job with the reasoning effort it froze. True when that differs.
@@ -1282,17 +1290,15 @@ class LearningWorker:
         failure means no provider call occurs.
         """
         cfg = self.settings
-        if self.batch:
-            job = self.ledger.claim(
-                self.worker_id,
-                lease_seconds=cfg.lease_seconds,
-                max_attempts=cfg.max_attempts,
-                batch=True,
-            )
-        else:
-            job = self.ledger.claim(
-                self.worker_id, lease_seconds=cfg.lease_seconds, max_attempts=cfg.max_attempts
-            )
+        options = {"batch": True} if self.batch else {}
+        if self.miner == "new":
+            options["newest_first"] = True
+        job = self.ledger.claim(
+            self.worker_id,
+            lease_seconds=cfg.lease_seconds,
+            max_attempts=cfg.max_attempts,
+            **options,
+        )
         if job is None:
             return {"status": "idle"}
         ident, lease = job["id"], job["lease_token"]
@@ -1305,6 +1311,15 @@ class LearningWorker:
         state = dict(job.get("progress") or {})
         current_provider = self.provider
         try:
+            if job.get("kind", "extract") == "extract":
+                if self.miner == "new":
+                    from .learning_miner_worker import run_miner
+
+                    result = run_miner(self, job, state)
+                    if result is not None:
+                        return result
+                elif state.pop("miner", None) is not None:
+                    job["progress"] = dict(state)
             frozen_effort = self._keep_frozen_effort(state)
             if job.get("kind", "extract") != "extract":
                 from .learning_synthesis import run_derivation
@@ -1325,7 +1340,7 @@ class LearningWorker:
                 # effort that has done no work yet starts again as a new job
                 # under the newest contract and the current effort.
                 # The operator's omit mode is not partial work; it stays (NOBLIVION-263).
-                kept = ("provider_metrics", "withheld_omitted")
+                kept = ("provider_metrics", "withheld_omitted", "miner")
                 progress = {key: progress[key] for key in kept if key in progress}
                 progress["refrozen_from"] = self._job_contract(job["progress"], sources)
                 if frozen_effort:
@@ -2046,9 +2061,6 @@ class LearningWorker:
     ) -> ProviderResponse:
         """One reservation per extraction or semantic call, including retries."""
         cfg = self.settings
-        submitted = json.dumps(messages, ensure_ascii=False)
-        if unsafe_request(messages):
-            raise ValidationError("unsafe final provider context")
         call_key = hashlib.sha256(
             json.dumps(
                 [
@@ -2065,33 +2077,60 @@ class LearningWorker:
         ).hexdigest()
         if state.get("output_limit_hold") == call_key:
             raise ProviderError("length")
-        tokens = len(submitted.encode()) + cfg.max_output_tokens
+        tokens = len(json.dumps(messages, ensure_ascii=False).encode()) + cfg.max_output_tokens
         if response_schema is not None:
             tokens += len(json.dumps(response_schema).encode())
+
+        def before_send():
+            state["call_configuration"] = self._configuration(
+                job.get("contract", DERIVATION_CONTRACT)
+            )
+            state.pop("output_limit_hold", None)
+            self.ledger.checkpoint(job["id"], job["lease_token"], state)
+            if before_provider is not None:
+                before_provider()
+
+        def send():
+            return self.provider.complete(
+                messages,
+                max_tokens=cfg.max_output_tokens,
+                timeout=cfg.timeout_seconds,
+                response_schema=response_schema,
+            )
+
+        return self._reserved_call(
+            job,
+            messages,
+            state,
+            send,
+            tokens=tokens,
+            timeout=cfg.timeout_seconds,
+            before_send=before_send,
+            call_key=call_key,
+        )
+
+    def _reserved_call(
+        self, job, messages, state, send, *, tokens, timeout, before_send=None, call_key=None
+    ):
+        """One checked, reserved, measured and settled model call of either miner."""
+        if unsafe_request(messages):
+            raise ValidationError("unsafe final provider context")
         cost = self.provider.estimate_cost(tokens)
         reservation = self.ledger.reserve(
             job["id"],
             job["lease_token"],
             limits=self.budget_limits,
             estimated_tokens=tokens,
-            estimated_seconds=cfg.timeout_seconds,
+            estimated_seconds=timeout,
             estimated_cost=cost,
         )
-        state["call_configuration"] = self._configuration(job.get("contract", DERIVATION_CONTRACT))
-        state.pop("output_limit_hold", None)
-        self.ledger.checkpoint(job["id"], job["lease_token"], state)
-        if before_provider is not None:
-            before_provider()
+        if before_send is not None:
+            before_send()
         started = time.monotonic()
         response, failure = None, None
         try:
-            response = self.provider.complete(
-                messages,
-                max_tokens=cfg.max_output_tokens,
-                timeout=cfg.timeout_seconds,
-                response_schema=response_schema,
-            )
-            if time.monotonic() - started > cfg.timeout_seconds:
+            response = send()
+            if time.monotonic() - started > timeout:
                 raise ProviderError("timeout", tokens=response.tokens)
             # The provider answered: a later outage starts at retry_delay again,
             # and the checkpoint in finally stores this (NOBLIVION-253).
@@ -2099,9 +2138,9 @@ class LearningWorker:
             state.pop("unavailable_since", None)
         except ProviderError as exc:
             failure = exc
-            if exc.reason == "length":
+            if exc.reason == "length" and call_key is not None:
                 state["output_limit_hold"] = call_key
-            if exc.reason == "timeout" and response is None and self._provider_hangs(job):
+            if exc.reason == "timeout" and response is None and self._provider_hangs(job, timeout):
                 failure = ProviderError("unavailable")
                 raise failure from exc
             raise
@@ -2139,7 +2178,7 @@ class LearningWorker:
             )
         return response
 
-    def _provider_hangs(self, job: dict) -> bool:
+    def _provider_hangs(self, job: dict, timeout: float) -> bool:
         """True when a one-token probe gets no answer after a call timed out.
 
         NOBLIVION-255. The probe runs inside the reservation of the call that
@@ -2158,9 +2197,9 @@ class LearningWorker:
         probe = getattr(self.provider, "probe", None)
         if probe is None:
             return False
-        seconds = min(PROBE_TIMEOUT_SECONDS, self.settings.timeout_seconds)
-        since = time.time() - self.settings.timeout_seconds - seconds
-        # The reservation kept the lease for timeout_seconds + 30 s, and the
+        seconds = min(PROBE_TIMEOUT_SECONDS, timeout)
+        since = time.time() - timeout - seconds
+        # The reservation kept the lease for the timeout + 30 s, and the
         # call used the timeout. Keep the lease for the probe as well.
         self.ledger.renew_lease(job["id"], job["lease_token"], seconds + 30)
         try:

@@ -22,8 +22,11 @@ log = logging.getLogger("noblivion.learning")
 _REPORT = re.compile(r"night-[0-9]{4}-[0-9]{2}-[0-9]{2}\.(json|md)\Z")
 
 
-def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
-    """Count retained ledger records for [start, end), without reading note/source text."""
+def night_report(conn, start: float, end: float, scopes: set[tuple], miner: str = "new") -> dict:
+    """Count retained ledger records for [start, end), without reading note/source text.
+
+    ``miner`` is the configured miner. It names a night in which no session was read.
+    """
     ledger = LearningLedger(conn)
     decisions = dict(
         conn.execute(
@@ -50,6 +53,22 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
             sessions.add((row["project"], row["root"], row["session_id"]))
     for counts in model.values():
         counts["seconds"] = round(counts["seconds"], 3)
+    # NOBLIVION-296: each job that the new miner touched names the miner it ran with.
+    marks = [
+        json.loads(row[0] or "{}")
+        for row in conn.execute(
+            "SELECT json_extract(progress,'$.miner') FROM learning_jobs WHERE kind='extract' "
+            "AND id IN (SELECT job_id FROM learning_budget WHERE created_at>=? AND created_at<?)",
+            (start, end),
+        )
+    ]
+    miners = {mark.get("name", "old") for mark in marks} or {miner}
+    missing = {mark["missing"] for mark in marks if "missing" in mark}
+    dropped = conn.execute(
+        "SELECT coalesce(sum(json_extract(progress,'$.miner.dropped')),0) FROM learning_jobs "
+        "WHERE kind='extract' AND status='done' AND updated_at>=? AND updated_at<?",
+        (start, end),
+    ).fetchone()[0]
     finished, failed, waiting, had_work = Counter(), Counter(), Counter(), 0
     merges, waiting_reasons = {}, Counter()
     reading_work = merge_work = merge_failed = False
@@ -91,10 +110,11 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
 
     saved = decisions.get("add", 0)
     updated = decisions.get("update", 0) + decisions.get("supersede", 0)
+    strengthened = decisions.get("strengthen", 0)
     # A merge saves no lesson. A night with only merges fails when a merge
     # failed or when no merge got an answer.
     merge_ran = merge_ran or bool(finished["consolidate"])
-    alert = not (saved or updated) and (
+    alert = not (saved or updated or strengthened) and (
         reading_work or (merge_work and (merge_failed or not merge_ran))
     )
     reason = ""
@@ -121,9 +141,17 @@ def night_report(conn, start: float, end: float, scopes: set[tuple]) -> dict:
         "start": start,
         "end": end,
         "date": datetime.fromtimestamp(end).date().isoformat(),
+        "miner": " and ".join(sorted(miners)),
+        "miner_fallback": (
+            f"The model server has no {' and no '.join(sorted(missing))}, so the old miner ran."
+            if missing
+            else ""
+        ),
         "sessions_read": len(sessions),
         "lessons_saved": saved,
+        "lessons_strengthened": strengthened,
         "lessons_updated": updated,
+        "lessons_dropped": dropped,
         "conflicts": decisions.get("conflict", 0),
         "rejected": decisions.get("reject", 0),
         "jobs_finished": dict(finished),
@@ -145,9 +173,16 @@ def markdown(report: dict) -> str:
     lines = [f"# Learning night {report['date']}", ""]
     if report["alert"]:
         lines += ["**Alert:** " + report["reason"], ""]
+    # A saved report of an older version has no miner fields.
+    if report.get("miner_fallback"):
+        lines += [report["miner_fallback"], ""]
     lines += [
+        f"Miner: {report.get('miner', 'old')}",
         f"Sessions read: {report['sessions_read']}",
-        f"Lessons saved: {report['lessons_saved']}, updated: {report['lessons_updated']}",
+        f"Lessons saved: {report['lessons_saved']}, "
+        f"strengthened: {report.get('lessons_strengthened', 0)}, "
+        f"updated: {report['lessons_updated']}, "
+        f"dropped by the checks: {report.get('lessons_dropped', 0)}",
         f"Conflicts: {report['conflicts']}, rejected: {report['rejected']}",
         f"Jobs that waited: {report['work_waited']}",
     ]
@@ -214,7 +249,7 @@ def write_report(conn, data_dir: Path, settings: dict, now: datetime) -> None:
     else:
         scopes = {(s["project"], s["root"]) for s in settings["scopes"]}
         with db.read_tx(conn):
-            report = night_report(conn, start, end, scopes)
+            report = night_report(conn, start, end, scopes, settings.get("miner", "new"))
         path.parent.mkdir(mode=0o700, exist_ok=True)
         _atomic_text(path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         if report["alert"]:

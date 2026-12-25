@@ -68,6 +68,7 @@ def test_capture_to_background_memory_to_independent_recall(tmp_path):
     folder = st.settings.memory_dirs[0]
     namespace, root = st.namespace, folder.parent.name
     settings = {
+        "miner": "old",  # the fixture model answers the requests of the old miner
         "scopes": [{"project": namespace, "root": root, "memory_dir": str(folder)}],
         "provider": {
             "endpoint": f"http://127.0.0.1:{model.server_port}/v1",

@@ -1,0 +1,705 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The nightly worker with the new miner: temporary stores and a fake model (NOBLIVION-296)."""
+
+import json
+import logging
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from noblivion import embedding, learning_miner_worker, learning_runtime
+from noblivion.learning import (
+    BudgetExceeded,
+    BudgetLimits,
+    ConcurrencyExceeded,
+    LearningLedger,
+    LeaseLost,
+    StepAside,
+    text_hash,
+)
+from noblivion.learning_miner import (
+    CHECK_SCHEMA,
+    COMPARE_SCHEMA,
+    JUDGE_SCHEMA,
+    MAX_OUTPUT_TOKENS,
+    QUESTIONS_SCHEMA,
+    READ_SCHEMA,
+    Miner,
+    ebnf,
+)
+from noblivion.learning_miner_worker import CHECK_ANSWER, CHECK_GRAMMAR, MinerMemory
+from noblivion.learning_night import markdown, night_report
+from noblivion.learning_worker import (
+    LearningWorker,
+    LetterResponse,
+    ProviderError,
+    ProviderResponse,
+    WorkerSettings,
+)
+from test_learning_miner import RULE, add, judge, proposal, questions, read, yes
+from test_learning_nearest import Service
+from test_learning_night_window import INSIDE, at, manual_pool
+from test_learning_parallel import FakeStore, capture, rows, wait_for, write_settings
+
+ANSWERS = {
+    ebnf(READ_SCHEMA): lambda payload, schema: read(proposal()),
+    ebnf(CHECK_SCHEMA): yes,
+    ebnf(JUDGE_SCHEMA): judge,
+    ebnf(QUESTIONS_SCHEMA): questions,
+    ebnf(COMPARE_SCHEMA): add,
+}
+SCHEMAS = {
+    ebnf(schema): schema
+    for schema in (READ_SCHEMA, CHECK_SCHEMA, JUDGE_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
+}
+LIMITS = BudgetLimits(max_calls=1000, max_seconds=10**7, max_tokens=10**9)
+
+
+class Model:
+    """A server with both features. ``before`` can replace or break the nth real call."""
+
+    endpoint, model = "http://127.0.0.1:9/v1", "fixture-model"
+
+    def __init__(self, before=lambda number, kind: None, check=CHECK_ANSWER, letters=None):
+        self.before, self.check, self.check_letters = before, check, letters or {"A": 1.0}
+        self.checks, self.sent, self.old = [], [], 0
+        self.before_old = lambda: None
+
+    def estimate_cost(self, tokens):
+        return 0.0
+
+    def answer(self, kind, request, default):
+        self.sent.append((kind, json.dumps(request)))
+        answer = self.before(len(self.sent), kind)
+        answer = default() if answer is None else answer
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def letters(self, messages, letters, *, timeout, reasoning_effort):
+        assert timeout == 300 and reasoning_effort == "none"
+        if len(messages) == 1:
+            self.checks.append("logprobs")
+            if isinstance(self.check_letters, Exception):
+                raise self.check_letters
+            return LetterResponse(self.check_letters, 9, None)
+        return self.answer("letters", messages, lambda: LetterResponse({"A": 0.88}, 9, None))
+
+    def complete(
+        self,
+        messages,
+        *,
+        max_tokens,
+        timeout,
+        grammar=None,
+        response_schema=None,
+        reasoning_effort=None,
+    ):
+        if grammar is None:
+            self.old += 1
+            self.before_old()
+            return ProviderResponse('{"version":1,"candidates":[]}', 50)
+        assert timeout == 300 and reasoning_effort == "none"
+        if grammar == CHECK_GRAMMAR:
+            self.checks.append("grammar")
+            if isinstance(self.check, Exception):
+                raise self.check
+            return ProviderResponse(self.check, 9)
+        assert max_tokens == MAX_OUTPUT_TOKENS
+        payload = messages[1]["content"]
+        if SCHEMAS[grammar] is not READ_SCHEMA:
+            payload = json.loads(payload)
+
+        def default():
+            return ProviderResponse(json.dumps(ANSWERS[grammar](payload, SCHEMAS[grammar])), 99)
+
+        return self.answer("complete", messages, default)
+
+
+@pytest.fixture
+def store(tmp_path):
+    return FakeStore(tmp_path)
+
+
+def run(store, model, *, memory=None, miner="new", pool=None, wrap=None, **options):
+    with store.connection() as conn:
+        conn.execute("UPDATE learning_jobs SET next_attempt=0 WHERE status='pending'")
+        ledger = learning_runtime.PooledLedger(conn, pool or manual_pool(store))
+        if wrap:
+            wrap(ledger)
+        worker = LearningWorker(
+            ledger,
+            model,
+            WorkerSettings(window_chars=4096),
+            LIMITS,
+            miner=miner,
+            memory=memory,
+            **options,
+        )
+        return worker.run_once()
+
+
+def job(store):
+    [row] = rows(store, "SELECT * FROM learning_jobs WHERE kind='extract'")
+    return {**row, "progress": json.loads(row["progress"])}
+
+
+def notes(store):
+    return [row["statement"] for row in rows(store, "SELECT statement FROM learning_notes")]
+
+
+# --- a whole job -----------------------------------------------------------
+
+
+def test_a_job_ends_with_a_saved_lesson_and_every_call_is_in_the_budget(store):
+    capture(store, 2, RULE + " {index}")
+    model, memory = Model(), MinerMemory()
+    result = run(store, model, memory=memory)
+    assert result["status"] == "done" and result["results"][0]["action"] == "add"
+    assert notes(store) == [RULE]
+    assert model.checks == ["logprobs", "grammar"] and model.old == 0
+    budget = rows(store, "SELECT * FROM learning_budget ORDER BY created_at")
+    assert len(budget) == 2 + len(model.sent)
+    assert {row["status"] for row in budget} == {"settled"}
+    # Each call reserves the 300 s and the output limit that the miner passes.
+    assert {row["seconds"] for row in budget} == {300}
+    kinds = [1, 32] + [1 if kind == "letters" else MAX_OUTPUT_TOKENS for kind, _ in model.sent]
+    assert all(row["tokens"] > limit for row, limit in zip(budget, kinds, strict=True))
+    [done] = rows(store, "SELECT progress FROM learning_jobs WHERE status='done'")
+    progress = json.loads(done["progress"])
+    assert "execution_fingerprint" not in progress and "existing_notes" not in progress
+    assert progress["miner"] == {"name": "new", "dropped": 0}
+    assert progress["provider_metrics"]["calls"] == len(budget)
+    # The server is asked for its features once per start.
+    assert run(store, model, memory=memory)["status"] == "done"
+    assert model.checks == ["logprobs", "grammar"]
+
+
+def test_the_lease_covers_one_call_of_the_miner(store):
+    capture(store, 1, RULE)
+    left = []
+
+    def look(number, kind):
+        [row] = rows(store, "SELECT lease_until-strftime('%s','now') AS left FROM learning_jobs")
+        left.append(row["left"])
+
+    assert run(store, Model(look))["status"] == "done"
+    assert min(left) > 300
+
+
+# --- the feature check -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "features,missing",
+    [
+        ({"letters": ProviderError("invalid")}, "logprobs"),
+        ({"letters": ProviderError("transport")}, "logprobs"),
+        ({"check": "The red door is open."}, "grammar"),
+        ({"check": '{"answer":"red"}'}, "grammar"),
+        ({"check": ProviderError("length")}, "grammar"),
+        ({"check": ProviderError("transport")}, "grammar"),
+    ],
+)
+def test_a_server_without_a_feature_runs_the_old_miner(store, caplog, features, missing):
+    capture(store, 2, RULE + " {index}")
+    model, memory = Model(**features), MinerMemory()
+    with caplog.at_level(logging.WARNING, logger="noblivion.learning"):
+        assert run(store, model, memory=memory)["status"] == "done"
+        checks = list(model.checks)
+        assert run(store, model, memory=memory)["status"] == "done"
+    assert model.checks == checks and model.sent == [] and model.old == 2
+    assert [record.getMessage() for record in caplog.records] == [
+        f"the model server has no {missing}; the old miner runs until the next start"
+    ]
+    for row in rows(store, "SELECT progress FROM learning_jobs"):
+        assert json.loads(row["progress"])["miner"] == {"name": "old", "missing": missing}
+    # A new start asks again.
+    assert MinerMemory().missing == {}
+
+
+@pytest.mark.parametrize("features", [{"letters": None}, {"check": None}])
+def test_an_unreachable_server_is_not_a_missing_feature(store, features):
+    capture(store, 1, RULE)
+    memory = MinerMemory()
+    model = Model(**{key: ProviderError("unavailable") for key in features})
+    assert run(store, model, memory=memory)["error"] == "Provider:unavailable"
+    assert (job(store)["status"], job(store)["attempts"]) == ("pending", 0)
+    assert memory.missing == {} and model.old == 0
+    assert run(store, Model(), memory=memory)["status"] == "done"
+    assert notes(store) == [RULE]
+
+
+# --- stop and replay -------------------------------------------------------
+
+
+@pytest.mark.parametrize("last", [1, 3, 6])
+def test_a_stopped_job_keeps_its_attempt_and_asks_nothing_twice(store, last):
+    capture(store, 1, RULE)
+    pool, memory = manual_pool(store), MinerMemory()
+
+    def close(number, kind):
+        if number == last:
+            pool.clock = lambda: at(6, 0)  # the window closes during this call
+
+    model = Model(close)
+    result = run(store, model, memory=memory, pool=pool)
+    assert result["error"] == "StepAside" and len(model.sent) == last
+    assert (job(store)["status"], job(store)["attempts"]) == ("pending", 0)
+    assert notes(store) == [] and pool.slots.used == 0
+    pool.clock = lambda: INSIDE
+    assert run(store, model, memory=memory, pool=pool)["status"] == "done"
+    assert notes(store) == [RULE]
+    assert len(set(model.sent)) == len(model.sent)
+    [count] = rows(store, "SELECT count(*) AS n FROM learning_budget")
+    assert count["n"] == 2 + len(model.sent)  # a replay reserves nothing
+    assert not memory._jobs
+
+
+def test_after_a_restart_the_job_starts_from_its_first_line(store):
+    capture(store, 1, RULE)
+    pool = manual_pool(store)
+
+    def close(number, kind):
+        pool.clock = lambda: at(6, 0)
+
+    first, second = Model(close), Model()
+    assert run(store, first, memory=MinerMemory(), pool=pool)["error"] == "StepAside"
+    pool.clock = lambda: INSIDE
+    assert run(store, second, memory=MinerMemory(), pool=pool)["status"] == "done"
+    assert second.sent[0] == first.sent[0]
+
+
+def test_a_request_that_the_miner_repeats_replays_its_second_answer(store):
+    capture(store, 1, RULE)
+    pool, memory = manual_pool(store), MinerMemory()
+
+    def before(number, kind):
+        if number == 1:
+            return ProviderResponse("not JSON", 9)
+        if number == 3:
+            pool.clock = lambda: at(6, 0)
+
+    model = Model(before)
+    assert run(store, model, memory=memory, pool=pool)["error"] == "StepAside"
+    assert model.sent[0] == model.sent[1]
+    pool.clock = lambda: INSIDE
+    assert run(store, model, memory=memory, pool=pool)["status"] == "done"
+    assert notes(store) == [RULE] and model.sent.count(model.sent[0]) == 2
+
+
+def test_the_memory_is_bounded_and_forgets_a_job_that_is_over(store):
+    capture(store, 1, RULE)
+    memory = MinerMemory()
+    for number in range(learning_miner_worker.MEMORY_JOBS + 5):
+        memory.replies(f"other-{number}")
+    assert len(memory._jobs) == learning_miner_worker.MEMORY_JOBS
+    seen = []
+
+    def fail(number, kind):
+        seen.append(len(memory._jobs))
+        return ProviderError("transport") if number == 2 else None
+
+    model = Model(fail)
+    assert run(store, model, memory=memory)["error"] == "Provider:transport"
+    assert list(memory._jobs) == [job(store)["id"]]  # it can run again
+    with store.connection() as conn:
+        conn.execute("UPDATE learning_jobs SET status='exhausted'")
+        memory.prune(conn)
+    assert not memory._jobs
+
+
+# --- faults ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fault,status,error,attempts",
+    [
+        (StepAside("queue", 5), "deferred", "StepAside", 0),
+        (ConcurrencyExceeded("busy"), "deferred", "ConcurrencyExceeded", 0),
+        (BudgetExceeded("spent"), "deferred", "BudgetExceeded", 0),
+        (LeaseLost("gone"), "lease_lost", None, 1),
+        (sqlite3.OperationalError("disk I/O error"), "failed", "OperationalError", 1),
+        (ProviderError("transport"), "failed", "Provider:transport", 1),
+        (ProviderError("invalid"), "failed", "Provider:invalid", 1),
+        (ProviderError("incomplete"), "failed", "Provider:incomplete", 1),
+        (ProviderError("empty"), "failed", "Provider:empty", 1),
+        (ProviderError("unavailable"), "deferred", "Provider:unavailable", 0),
+    ],
+)
+@pytest.mark.parametrize("last", [1, 2])
+def test_a_fault_stops_the_job_and_todays_rule_applies(store, fault, status, error, attempts, last):
+    """The first call is a read, the second a gate question: both must stop the job."""
+    capture(store, 1, RULE)
+    model = Model(
+        lambda number, kind: fault if number == last and isinstance(fault, ProviderError) else None
+    )
+
+    def wrap(ledger):
+        if not isinstance(fault, ProviderError):
+            real = ledger.reserve
+
+            def reserve(*args, **kwargs):
+                if len(model.checks) == 2 and len(model.sent) == last - 1:
+                    if isinstance(fault, LeaseLost):
+                        ledger.conn.execute("UPDATE learning_jobs SET lease_until=0")
+                    raise fault
+                return real(*args, **kwargs)
+
+            ledger.reserve = reserve
+
+    result = run(store, model, wrap=wrap)
+    assert (result["status"], result.get("error")) == (status, error)
+    assert job(store)["attempts"] == attempts
+    assert notes(store) == [] and result.get("permanent") in (None, False)
+
+
+@pytest.mark.parametrize("reason", ["length", "timeout"])
+def test_the_miner_itself_handles_a_long_or_slow_answer(store, reason):
+    """The read has one row, so the miner cannot split it: the job ends with no lesson."""
+    capture(store, 1, RULE)
+    model = Model(lambda number, kind: ProviderError(reason) if number == 1 else None)
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [] and len(model.sent) == 1
+
+
+@pytest.mark.parametrize("last", range(2, 9))
+def test_one_timeout_on_a_live_server_is_asked_again(store, last):
+    """Calls 2 to 8 are the gate questions, the checks, the questions and the comparison."""
+    with_note(store)
+    model = Model(lambda number, kind: ProviderError("timeout") if number == last else None)
+    result = run(store, model)
+    assert result["status"] == "done", result
+    assert model.sent[last - 1] in model.sent[last:]
+    assert [item["action"] for item in result["results"]] == ["strengthen"]
+
+
+def test_a_server_that_hangs_in_a_job_is_an_outage_at_the_second_timeout(store):
+    capture(store, 1, RULE)
+    memory = MinerMemory()
+    model = Model(lambda number, kind: ProviderError("timeout") if number >= 2 else None)
+    model.probe = lambda *, timeout: False
+    seen = []
+
+    def wrap(ledger):
+        # The read settled just before the first timeout, but not before the second.
+        ledger.provider_answered_since = lambda since: seen.append(since) or len(seen) == 1
+
+    result = run(store, model, memory=memory, wrap=wrap)
+    assert (result["status"], result["error"]) == ("deferred", "Provider:unavailable")
+    assert job(store)["attempts"] == 0 and len(model.sent) == 3
+    assert run(store, Model(), memory=memory)["status"] == "done"
+    assert notes(store) == [RULE]
+
+
+@pytest.mark.parametrize("answers,status", [(True, "done"), (False, "deferred")])
+def test_a_timeout_of_a_server_that_is_down_is_an_outage(store, answers, status):
+    capture(store, 1, RULE)
+    model = Model(lambda number, kind: ProviderError("timeout") if number == 1 else None)
+    model.probe = lambda *, timeout: answers
+
+    def wrap(ledger):
+        ledger.provider_answered_since = lambda since: False
+
+    result = run(store, model, wrap=wrap)
+    assert result["status"] == status
+    if not answers:
+        assert result["error"] == "Provider:unavailable" and job(store)["attempts"] == 0
+
+
+def test_an_unsafe_result_fails_the_job_for_good_with_a_fixed_text(store, monkeypatch):
+    capture(store, 1, RULE)
+
+    def unsafe(self, *args):
+        raise ValueError("unsafe miner result")
+
+    monkeypatch.setattr(Miner, "run", unsafe)
+    memory = MinerMemory()
+    result = run(store, Model(), memory=memory)
+    assert result["permanent"] is True and not memory._jobs
+    assert job(store)["last_error"] == "ValidationError: unsafe miner result"
+
+
+# --- a switch between the miners -------------------------------------------
+
+
+def old_progress(store):
+    """A job of two windows that the old miner stopped after the first one."""
+    texts = [RULE, *(f"Routine context {n}. " * 90 for n in range(9))]
+    with store.connection() as conn:
+        LearningLedger(conn).capture_batch(
+            {
+                "batch_id": "long",
+                "namespace": "demo",
+                "root": "example",
+                "session_id": "long",
+                "source_client": "codex",
+                "records": [
+                    {
+                        "source_id": f"source-{n}",
+                        "source_hash": text_hash(text),
+                        "role": "user",
+                        "content": text,
+                        "observed_at": "2026-01-02T12:00:00Z",
+                    }
+                    for n, text in enumerate(texts)
+                ],
+            }
+        )
+    pool, model = manual_pool(store), Model()
+    model.before_old = lambda: setattr(pool, "clock", lambda: at(6, 0))
+    assert run(store, model, miner="old", pool=pool)["error"] == "StepAside"
+    progress = job(store)["progress"]
+    assert progress["next_window"] == 1
+    return progress
+
+
+def test_the_new_miner_ignores_the_progress_of_the_old_one(store):
+    before = old_progress(store)
+    model = Model()
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [RULE] and RULE in model.sent[0][1]
+    after = job(store)["progress"]
+    assert set(after.pop("miner")) == {"name", "dropped"}
+    assert after.pop("provider_metrics")["calls"] == 1 + 2 + len(model.sent)
+    before.pop("provider_metrics")
+    assert after == before
+
+
+def test_the_old_miner_goes_on_after_the_new_one(store):
+    before = old_progress(store)
+    fault = Model(lambda number, kind: ProviderError("transport"))
+    assert run(store, fault)["error"] == "Provider:transport"
+    model = Model()
+    assert run(store, model, miner="old")["status"] == "done"
+    assert model.old >= 1 and model.sent == [] == model.checks
+    after = job(store)["progress"]
+    assert after["execution_fingerprint"] == before["execution_fingerprint"]
+    assert "miner" not in after
+
+
+def test_the_fallback_goes_on_with_a_started_job(store):
+    before = old_progress(store)
+    model = Model(letters=ProviderError("invalid"))
+    assert run(store, model)["status"] == "done"
+    after = job(store)["progress"]
+    assert after["execution_fingerprint"] == before["execution_fingerprint"]
+    assert after["miner"] == {"name": "old", "missing": "logprobs"}
+
+
+def test_a_merge_job_has_the_same_configuration_with_both_miners(store, monkeypatch):
+    from noblivion import learning_synthesis
+
+    with store.connection() as conn:
+        conn.execute("INSERT INTO learning_batches VALUES ('m','m','demo','example','s',0,0)")
+        conn.execute(
+            "INSERT INTO learning_jobs(id,batch_id,kind,project,root,session_id,status,progress,"
+            "created_at,updated_at) "
+            "VALUES ('m','m','consolidate','demo','example','s','pending','{}',0,0)"
+        )
+    seen = []
+
+    def stop(ledger, merge, call):
+        seen.append(merge["progress"])
+        raise StepAside("queue", 0)
+
+    monkeypatch.setattr(learning_synthesis, "run_derivation", stop)
+    model = Model()
+    for miner in ("old", "new", "old"):
+        assert run(store, model, miner=miner)["error"] == "StepAside"
+    assert seen[0] == seen[1] == seen[2] and seen[0]["worker_fingerprint"]
+    assert "miner" not in seen[0] and model.checks == []
+
+
+# --- notes and vectors -----------------------------------------------------
+
+
+def with_note(store, model=None):
+    capture(store, 2, RULE + " {index}")
+    model, memory = model or Model(), MinerMemory()
+    assert run(store, model, memory=memory)["status"] == "done"
+    model.sent.clear()
+    return model, memory
+
+
+def test_the_lessons_are_compared_by_the_vectors_of_the_store(store, monkeypatch):
+    model, memory = with_note(store)
+    seen = []
+    compare = Miner.compare
+
+    def spy(self, lessons, notes, prior=(), vectors=None):
+        seen.append(vectors)
+        return compare(self, lessons, notes, prior, vectors)
+
+    monkeypatch.setattr(Miner, "compare", spy)
+    assert run(store, model, memory=memory, embedding=Service())["status"] == "done"
+    [note] = rows(store, "SELECT note_id FROM learning_notes LIMIT 1")
+    assert {note["note_id"], "candidate:0"} <= set(seen[0])
+
+
+def test_an_embedder_that_is_not_ready_defers_the_job_as_the_old_miner_does(store):
+    model, memory = with_note(store)
+    service = Service(embedding.STATE_LOADING)
+    result = run(store, model, memory=memory, embedding=service)
+    assert result["error"] == "SemanticEmbeddingUnavailable"
+    asked = list(model.sent)
+    result = run(store, model, memory=memory, embedding=Service())
+    assert result["status"] == "done"
+    assert model.sent[: len(asked)] == asked and len(set(model.sent)) == len(model.sent)
+
+
+def test_an_unsafe_note_does_not_spoil_the_comparison(store):
+    model, memory = with_note(store)
+    with store.connection() as conn:
+        conn.execute(
+            "INSERT INTO learning_notes SELECT 'unsafe',project,root,'k2','p2',revision,status,"
+            "scope,category,title,?,observed_at,effective_at,file_hash,created_at,updated_at "
+            "FROM learning_notes",
+            ("Use the notebook token ghp_" + "a1B2" * 9,),
+        )
+    result = run(store, model, memory=memory)
+    assert [item["action"] for item in result["results"]] != ["reject"]
+    assert "ghp_" not in json.dumps(model.sent)
+
+
+# --- the setting -----------------------------------------------------------
+
+
+def set_miner(tmp_path, miner, **budget):
+    write_settings(tmp_path, 1, **budget)
+    path = tmp_path / "learning.json"
+    value = json.loads(path.read_text())
+    value.pop("miner")
+    if miner is not None:
+        value["miner"] = miner
+    path.write_text(json.dumps(value))
+    return learning_runtime.load_settings(tmp_path)
+
+
+def test_the_setting_is_new_by_default_and_an_unknown_value_turns_learning_off(tmp_path):
+    assert learning_runtime.miner_option(set_miner(tmp_path, None)) == "new"
+    assert learning_runtime.miner_option(set_miner(tmp_path, "old")) == "old"
+    for wrong in ("newer", "", None, 1, ["new"]):
+        value = set_miner(tmp_path, "old")
+        with pytest.raises(ValueError):
+            learning_runtime.miner_option({**value, "miner": wrong})
+    assert set_miner(tmp_path, "both")["enabled"] is False
+
+
+def test_the_share_limit_must_allow_one_call_of_the_selected_miner(tmp_path):
+    # 0.05 x 3600 = 180 s: enough for a 60 s call, not for a 300 s call.
+    assert set_miner(tmp_path, "old", max_busy_share=0.05)["enabled"] is True
+    assert set_miner(tmp_path, "new", max_busy_share=0.05)["enabled"] is False
+    assert set_miner(tmp_path, "new", max_busy_share=0.1)["enabled"] is True
+
+
+class Server(BaseHTTPRequestHandler):
+    """The HTTP form of ``Model``."""
+
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        choice = {"finish_reason": "stop", "message": {"content": "A"}}
+        try:
+            if body.get("logprobs"):
+                reply = self.server.fake.letters(
+                    body["messages"], (), timeout=300, reasoning_effort=body["reasoning_effort"]
+                )
+                top = [{"token": "A", "logprob": 0.0}, {"token": "B", "logprob": -2.0}]
+                choice["logprobs"] = {"content": [{"top_logprobs": top}]}
+            else:
+                reply = self.server.fake.complete(
+                    body["messages"],
+                    max_tokens=body["max_tokens"],
+                    timeout=300,
+                    grammar=body["structured_outputs"]["grammar"],
+                    reasoning_effort=body["reasoning_effort"],
+                )
+                choice["message"]["content"] = reply.content
+            data = {"choices": [choice], "usage": {"total_tokens": reply.tokens}}
+            status = 200
+        except Exception as exc:  # noqa: BLE001 - the test sees the status
+            data, status = {"error": repr(exc)}, 400
+        data = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_the_worker_loops_run_the_new_miner_over_http(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    server.fake = Model()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    store = FakeStore(tmp_path)
+    capture(store, 2, RULE + " {index}")
+    settings = set_miner(tmp_path, None)
+    settings["provider"]["endpoint"] = f"http://127.0.0.1:{server.server_port}/v1"
+    pool = learning_runtime.LearningPool(store)
+    try:
+        pool.update(settings)
+        assert pool.call_seconds == 300
+        done = "SELECT 1 FROM learning_jobs WHERE kind='extract' AND status='done'"
+        wait_for(lambda: len(rows(store, done)) == 2)
+    finally:
+        store._jobs_stop.set()
+        pool.shutdown(timeout=10)
+        server.shutdown()
+        server.server_close()
+    assert RULE in notes(store)
+    assert server.fake.checks == ["logprobs", "grammar"]
+
+
+# --- the night report ------------------------------------------------------
+
+
+def report(store, **options):
+    with store.connection() as conn:
+        return night_report(conn, 0, 10**11, {("demo", "example")}, **options)
+
+
+def test_the_report_names_the_miner_and_counts_its_results(store):
+    capture(store, 2, RULE + " {index}")
+    model, memory = Model(), MinerMemory()
+    assert report(store)["miner"] == "new"
+    assert report(store, miner="old")["miner"] == "old"
+    run(store, model, memory=memory)
+    first = report(store, miner="old")
+    assert (first["miner"], first["miner_fallback"]) == ("new", "")
+    assert first["lessons_saved"] == 1 and first["lessons_strengthened"] == 0
+    run(store, model, memory=memory)
+    with store.connection() as conn:
+        conn.execute("UPDATE learning_decisions SET action='strengthen'")
+        conn.execute(
+            "UPDATE learning_jobs SET progress=json_set(progress,'$.miner.dropped',3) "
+            "WHERE kind='extract'"
+        )
+    second = report(store)
+    # A night that only strengthened notes is a good night.
+    assert second["lessons_strengthened"] >= 1 and second["lessons_saved"] == 0
+    assert second["lessons_dropped"] == 6 and not second["alert"]
+    text = markdown(second)
+    assert "Miner: new\n" in text and "dropped by the checks: 6" in text
+    assert f"strengthened: {second['lessons_strengthened']}, updated: 0" in text
+
+
+def test_the_report_has_one_line_for_the_fallback(store):
+    capture(store, 2, RULE + " {index}")
+    model, memory = Model(check="The door is red."), MinerMemory()
+    run(store, model, memory=memory)
+    run(store, model, memory=memory)
+    result = report(store)
+    line = "The model server has no grammar, so the old miner ran."
+    assert (result["miner"], result["miner_fallback"]) == ("old", line)
+    assert markdown(result).count(line) == 1
+
+
+def test_a_saved_report_of_an_older_version_can_be_shown(store):
+    old = report(store)
+    for key in ("miner", "miner_fallback", "lessons_strengthened", "lessons_dropped"):
+        del old[key]
+    assert "Miner: old\n" in markdown(old)
