@@ -23,6 +23,7 @@ All notable changes to NOBLIVION. The format follows
 - The nightly run uses the new miner by default. Set `"miner": "old"` in `learning.json` to keep the old one. Each call of the new miner reserves 300 seconds, so check `budget.max_seconds` and `budget.max_busy_share` before you update. A model server without token probabilities or grammars keeps the old miner, and the log and the morning report say so. One lesson that fails its validation no longer fails its job. The morning report names the miner and counts strengthened and dropped lessons (NOBLIVION-296).
 - With the new miner, the nightly run reads the newest session text first; the reserved share for merging does not change. `noblivion learning undo-night --date YYYY-MM-DD` counts the note changes of the new miner in one night, and `--apply` undoes them. A note that changed later is listed and not touched (NOBLIVION-296).
 - A learning worker takes its next job without a long lock on the store. On a large store the planning of batch items held the write lock for 2 to 4 seconds, so other writes failed with "database is locked" and a learning job could lose an attempt (NOBLIVION-296).
+- A learning job that meets a locked database goes back to the queue with `DatabaseLocked`, waits `worker.retry_delay` seconds and keeps its attempt. Before, a slow disk could use up the attempts of a job. Other database errors still count an attempt (NOBLIVION-296).
 
 ## 0.1.57 - 2026-12-23
 

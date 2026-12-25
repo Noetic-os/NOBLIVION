@@ -2945,6 +2945,8 @@ class LearningLedger:
             return "waiting for a call slot", row["updated_at"], False
         if error == "StepAside":
             return "stepping aside for other model clients", row["updated_at"], False
+        if error == "DatabaseLocked":
+            return "the database was locked", row["updated_at"], False
         if error == "ScopeNotEnabled":
             return "scope not enabled", row["updated_at"], False
         if error.startswith("Context"):
