@@ -24,6 +24,7 @@ All notable changes to NOBLIVION. The format follows
 - With the new miner, the nightly run reads the newest session text first; the reserved share for merging does not change. `noblivion learning undo-night --date YYYY-MM-DD` counts the note changes of the new miner in one night, and `--apply` undoes them. A note that changed later is listed and not touched (NOBLIVION-296).
 - A learning worker takes its next job without a long lock on the store. On a large store the planning of batch items held the write lock for 2 to 4 seconds, so other writes failed with "database is locked" and a learning job could lose an attempt (NOBLIVION-296).
 - A learning job that meets a locked database goes back to the queue with `DatabaseLocked`, waits `worker.retry_delay` seconds and keeps its attempt. Before, a slow disk could use up the attempts of a job. Other database errors still count an attempt (NOBLIVION-296).
+- The new miner keeps fewer wrong lessons: a lesson needs a score of 0.90 for its quotes, before 0.85, and each statement needs 0.70, before 0.5. Before a lesson strengthens a note, one more short question asks whether the note already says the same; if not, the lesson becomes a new note. A lesson with quotes from tool output only no longer replaces the text of a note, because tool output can show an old copy: it becomes a conflict (NOBLIVION-296).
 
 ## 0.1.57 - 2026-12-23
 

@@ -2074,6 +2074,8 @@ class LearningLedger:
         ):
             # The queue reads the newest text first, so older text can come later.
             result = leave("reject", "the target has newer text")
+        elif action == "update" and all(ref["role"] == "tool" for ref in lesson["evidence"]):
+            result = leave("conflict", "tool output can show an old copy")
         elif action == "update":
             lesson["logical_key"] = row["logical_key"]
             result = self._write_note(lesson, *scope, row, "update", **change)

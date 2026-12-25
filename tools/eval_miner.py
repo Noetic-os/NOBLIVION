@@ -405,7 +405,8 @@ def report(run_data):
                 "new_output_tokens": sum(
                     (
                         1
-                        if call.get("step") in ("gate_useful", "gate_supported", "gate_added")
+                        if call.get("step")
+                        in ("gate_useful", "gate_supported", "gate_added", "gate_same")
                         else MAX_OUTPUT_TOKENS
                     )
                     if call["output_tokens"] is None
