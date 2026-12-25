@@ -256,7 +256,7 @@ def test_strengthen_keeps_the_proof_of_a_proven_fix(ledger):
 
 def test_update_replaces_text_and_quotes_and_keeps_the_old_revision(ledger):
     note_id = first_note(ledger)
-    job = start(ledger, 2, ("tool", "The build now makes the cache folder."))
+    job = start(ledger, 2, ("user", "The build now makes the cache folder."))
     new = lesson(
         "two", quote(ledger, "source-2-0"), lesson="The build now makes it.", category="fix"
     )
@@ -268,6 +268,26 @@ def test_update_replaces_text_and_quotes_and_keeps_the_old_revision(ledger):
     old = note["history"][0]["snapshot"]
     assert old["statement"] == "The build needs the cache folder (one)."
     assert [ref["source_id"] for ref in old["evidence"]] == ["source-1-0"]
+
+
+@pytest.mark.parametrize("role,action", [(None, "conflict"), ("assistant", "update")])
+def test_only_tool_output_never_replaces_the_text_of_a_note(ledger, role, action):
+    """Tool output can show an old copy, for example of a file."""
+    note_id = first_note(ledger)
+    before = ledger.inspect(note_id)
+    text = "The build now makes the cache folder."
+    rows = [("tool", text), ("tool", "It works.")] + ([(role, text)] if role else [])
+    job = start(ledger, 2, *rows)
+    refs = [quote(ledger, f"source-2-{i}") for i in range(len(rows))]
+    new = lesson("two", *refs, lesson="The build now makes it.")
+    [result] = save(ledger, job, [new], {"two": to("update", note_id)})
+    assert result["action"] == action
+    if action == "conflict":
+        assert result["reason"] == "tool output can show an old copy"
+        assert ledger.inspect(note_id)["statement"] == before["statement"]
+        assert ledger.inspect(note_id)["revision"] == 1
+        [conflict] = ledger.iter_conflicts("test", "sample-project")
+        assert (conflict["state"], conflict["note_id"]) == ("open", note_id)
 
 
 def user_rule(ledger, category):
@@ -286,6 +306,7 @@ def test_tool_output_never_replaces_a_rule_that_the_user_typed(ledger, target, c
     new = lesson("two", ref, category=category, lesson="Setup reads the red notebook.")
     [result] = save(ledger, job, [new], {"two": to("update", note_id)})
     assert result["action"] == "conflict"
+    assert result["reason"] == "the target is a rule that the user typed"
     note = ledger.inspect(note_id)
     assert (note["revision"], note["statement"], note["category"]) == (1, RULE, target)
     [conflict] = ledger.iter_conflicts("test", "sample-project")
@@ -365,7 +386,7 @@ def test_a_changed_or_missing_target_leaves_the_lesson_out(ledger, change):
     note_id = first_note(ledger)
     notes = ledger.semantic_notes("test", "sample-project")
     if change == "text":
-        job = start(ledger, 2, ("tool", "The build now makes the cache folder."))
+        job = start(ledger, 2, ("user", "The build now makes the cache folder."))
         save(
             ledger,
             job,
@@ -401,14 +422,14 @@ def test_a_note_that_another_job_only_strengthened_is_still_the_same_target(ledg
         [lesson("two", quote(ledger, "source-2-0"))],
         {"two": to("strengthen", note_id)},
     )
-    job = start(ledger, 3, ("tool", "The build now makes the cache folder."))
+    job = start(ledger, 3, ("user", "The build now makes the cache folder."))
     new = lesson("three", quote(ledger, "source-3-0"), lesson="The build makes the folder.")
     [result] = save(ledger, job, [new], {"three": to("update", note_id)}, notes)
     assert (result["action"], result["revision"]) == ("update", 3)
 
 
 def test_a_target_of_the_same_job_becomes_the_note_of_that_lesson(ledger):
-    job = start(ledger, 1, ("tool", TOOL), ("tool", "It stopped again."), ("tool", "Now it works."))
+    job = start(ledger, 1, ("tool", TOOL), ("tool", "It stopped again."), ("user", "Now it works."))
     refs = [quote(ledger, f"source-1-{i}") for i in range(3)]
     lessons = [
         lesson("one", refs[0]),
@@ -430,7 +451,7 @@ def test_a_target_of_the_same_job_becomes_the_note_of_that_lesson(ledger):
 
 def test_a_note_that_this_job_updated_is_not_the_compared_note_any_more(ledger):
     note_id = first_note(ledger)
-    job = start(ledger, 2, ("tool", "Now it works."), ("tool", "It stopped again."))
+    job = start(ledger, 2, ("user", "Now it works."), ("tool", "It stopped again."))
     lessons = [
         lesson("two", quote(ledger, "source-2-0"), lesson="The build works now."),
         lesson("three", quote(ledger, "source-2-1")),
@@ -720,7 +741,7 @@ def test_an_added_or_updated_lesson_with_a_quoted_quote_is_in_the_context(ledger
     [added] = save(ledger, job, [lesson("one", quote(ledger, "source-1-0", TOOL))])
     assert "The build needs the cache folder (one)." in context(ledger)
     text = "The build now makes the cache folder."
-    job = start(ledger, 2, ("tool", form.format(text)))
+    job = start(ledger, 2, ("user", form.format(text)))
     new = lesson("two", quote(ledger, "source-2-0", text), lesson="The build now makes it.")
     save(ledger, job, [new], {"two": to("update", added["note_id"])})
     assert "The build now makes it." in context(ledger)

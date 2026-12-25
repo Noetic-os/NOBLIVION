@@ -41,10 +41,10 @@ def undo(tmp_path, capsys):
     return run
 
 
-def night(ledger, number, lessons, comparisons=None, *, at):
+def night(ledger, number, lessons, comparisons=None, *, at, role="user"):
     """Save the lessons of one job, with ``at`` as the time of each new revision."""
     lessons = [lesson(name, **extra) for name, extra in lessons]
-    job = start(ledger, number, ("tool", " ".join(item["lesson"] for item in lessons)))
+    job = start(ledger, number, (role, " ".join(item["lesson"] for item in lessons)))
     for item in lessons:
         item["quotes"] = [quote(ledger, f"source-{number}-0")]
     results = save(ledger, job, lessons, comparisons)
@@ -59,13 +59,14 @@ def add_note(ledger, number=1, day=15, hour=2, name="one"):
     return note
 
 
-def change(ledger, action, note, number=2, day=16, hour=2, name="two", **extra):
+def change(ledger, action, note, number=2, day=16, hour=2, name="two", role="user", **extra):
     night(
         ledger,
         number,
         [(name, extra)],
         {name: to(action, note)},
         at=datetime(2026, 1, day, hour),
+        role=role,
     )
 
 
@@ -151,6 +152,18 @@ def test_two_changes_of_one_night_go_back_together(ledger, undo):
     change(ledger, "strengthen", note, number=3, hour=3, name="three")
     report = undo(SECOND, "--apply")
     assert counts(report) == {"added": 0, "updated": 1, "strengthened": 0, "already_undone": 0}
+    assert state(ledger, note) == before
+
+
+def test_a_refused_update_of_the_night_needs_no_undo(ledger, undo):
+    note = add_note(ledger)
+    before = state(ledger, note)
+    change(ledger, "strengthen", note, hour=1)
+    change(ledger, "update", note, number=3, hour=3, name="three", role="tool")
+    assert ledger.inspect(note)["revision"] == 2
+    report = undo(SECOND, "--apply")
+    assert counts(report) == {"added": 0, "updated": 0, "strengthened": 1, "already_undone": 0}
+    assert report["changed_later"] == []
     assert state(ledger, note) == before
 
 

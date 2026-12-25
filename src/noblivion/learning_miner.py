@@ -21,6 +21,8 @@ from .learning_extract import (
 from .learning_miner_gate import (
     ADDED_LIMIT,
     ADDED_PROMPT,
+    SAME_LIMIT,
+    SAME_PROMPT,
     SUPPORTED_LIMIT,
     SUPPORTED_PROMPT,
     SURE_LIMIT,
@@ -1524,14 +1526,29 @@ class Miner:
                     else:
                         results[key].append({"action": "undecided"})
             requests = unusable
+        texts = {key: note["statement"] for key, note in targets.items()}
+        texts.update((item["id"], item["lesson"]) for item in (*prior, *lessons))
         result = {}
         for key, answers in results.items():
             # One bad group leaves the lesson undecided. Else the strongest action wins.
             order = ("undecided", *reversed(ACTIONS))
-            result[full[key]] = min(
-                answers or [{"action": "undecided"}], key=lambda a: order.index(a["action"])
-            )
+            best = min(answers or [{"action": "undecided"}], key=lambda a: order.index(a["action"]))
+            if best["action"] == "strengthen":
+                matches = [a for a in answers if a["action"] == "strengthen"]
+                best = self.same_statement(texts[full[key]], matches, texts)
+            result[full[key]] = best
         return result
+
+    def same_statement(self, lesson, matches, texts):
+        """Return the first match whose note says the same. Compare also joins related notes."""
+        for match in matches:
+            payload = {"note": texts[match["note"]], "lesson": lesson}
+            score = self.gate_score("gate_same", SAME_PROMPT, payload)
+            if score is None:
+                return {"action": "undecided"}
+            if score >= SAME_LIMIT:
+                return match
+        return {"action": "add", "reason": f"gate_same: {score:.2f}"}
 
     def read(self, rows):
         """Recover lost read requests by splitting at row borders."""

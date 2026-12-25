@@ -38,7 +38,17 @@ from noblivion.learning_worker import (
     ProviderResponse,
     WorkerSettings,
 )
-from test_learning_miner import RULE, add, judge, proposal, questions, read, yes
+from test_learning_miner import (
+    RULE,
+    add,
+    compare_answer,
+    judge,
+    proposal,
+    questions,
+    read,
+    unsure,
+    yes,
+)
 from test_learning_nearest import Service
 from test_learning_night_window import INSIDE, at, manual_pool
 from test_learning_parallel import FakeStore, capture, rows, wait_for, write_settings
@@ -85,7 +95,7 @@ class Model:
             if isinstance(self.check_letters, Exception):
                 raise self.check_letters
             return LetterResponse(self.check_letters, 9, None)
-        return self.answer("letters", messages, lambda: LetterResponse({"A": 0.88}, 9, None))
+        return self.answer("letters", messages, lambda: LetterResponse(unsure(messages), 9, None))
 
     def complete(
         self,
@@ -258,6 +268,36 @@ def test_a_stopped_job_keeps_its_attempt_and_asks_nothing_twice(store, last):
     assert not memory._jobs
 
 
+@pytest.mark.parametrize("last", [8, 9])
+def test_the_same_question_is_reserved_and_replayed(store, monkeypatch, last):
+    """The job stops just before or just after the last call, the same question."""
+    _, memory = with_note(store)
+    monkeypatch.setitem(ANSWERS, ebnf(COMPARE_SCHEMA), same)
+    real = LearningLedger.save_lessons
+    [before] = rows(store, "SELECT count(*) AS n FROM learning_budget")
+    pool = manual_pool(store)
+
+    def close(number, kind):
+        if number == last == 8:
+            pool.clock = lambda: at(6, 0)
+
+    def stop(self, *args, **kwargs):
+        raise StepAside("queue", 5)
+
+    model = Model(close)
+    if last == 9:
+        monkeypatch.setattr(LearningLedger, "save_lessons", stop)
+    assert run(store, model, memory=memory, pool=pool)["error"] == "StepAside"
+    assert len(model.sent) == last
+    pool.clock = lambda: INSIDE
+    monkeypatch.setattr(LearningLedger, "save_lessons", real)
+    result = run(store, model, memory=memory, pool=pool)
+    assert [item["action"] for item in result["results"]] == ["strengthen"]
+    assert len(set(model.sent)) == len(model.sent) == 9 and model.sent[-1][0] == "letters"
+    [after] = rows(store, "SELECT count(*) AS n FROM learning_budget")
+    assert after["n"] - before["n"] == 9  # a replay reserves nothing
+
+
 def test_after_a_restart_the_job_starts_from_its_first_line(store):
     capture(store, 1, RULE)
     pool = manual_pool(store)
@@ -365,10 +405,15 @@ def test_the_miner_itself_handles_a_long_or_slow_answer(store, reason):
     assert notes(store) == [] and len(model.sent) == 1
 
 
-@pytest.mark.parametrize("last", range(2, 9))
-def test_one_timeout_on_a_live_server_is_asked_again(store, last):
-    """Calls 2 to 8 are the gate questions, the checks, the questions and the comparison."""
+def same(payload, schema):
+    return {"decisions": [compare_answer(both_true="yes")]}
+
+
+@pytest.mark.parametrize("last", range(2, 10))
+def test_one_timeout_on_a_live_server_is_asked_again(store, monkeypatch, last):
+    """Calls 2 to 9: gate questions, checks, questions, comparison and the same question."""
     with_note(store)
+    monkeypatch.setitem(ANSWERS, ebnf(COMPARE_SCHEMA), same)
     model = Model(lambda number, kind: ProviderError("timeout") if number == last else None)
     result = run(store, model)
     assert result["status"] == "done", result
@@ -606,7 +651,7 @@ class Server(BaseHTTPRequestHandler):
                 reply = self.server.fake.letters(
                     body["messages"], (), timeout=300, reasoning_effort=body["reasoning_effort"]
                 )
-                top = [{"token": "A", "logprob": 0.0}, {"token": "B", "logprob": -2.0}]
+                top = [{"token": "A", "logprob": 0.0}, {"token": "B", "logprob": -3.0}]
                 choice["logprobs"] = {"content": [{"top_logprobs": top}]}
             else:
                 reply = self.server.fake.complete(

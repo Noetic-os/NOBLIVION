@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from noblivion import learning_miner_gate
 from noblivion.learning_miner import (
     CHECK_SCHEMA,
     COMPARE_SCHEMA,
@@ -33,6 +34,7 @@ from noblivion.learning_miner import (
     unquoted_claim,
     validate_lesson,
 )
+from noblivion.learning_miner_gate import SUPPORTED_PROMPT
 from noblivion.learning_worker import LetterResponse, ProviderError, ProviderResponse
 
 RULE = "Use the blue notebook for setup."
@@ -70,6 +72,11 @@ def valid_lesson():
     return {**lesson, "id": "lesson-1", "questions": ["Which notebook?", "What is the setup rule?"]}
 
 
+def unsure(messages):
+    """A gate answer that passes, but low enough that the written check runs too."""
+    return {"A": 0.9 if messages[0]["content"] == SUPPORTED_PROMPT else 0.88}
+
+
 class Fake:
     def __init__(self, *answers, gates=None):
         self.answers = iter(answers)
@@ -81,8 +88,7 @@ class Fake:
     def letters(self, messages, letters, *, timeout, reasoning_effort=None):
         assert timeout == 300 and reasoning_effort == "none"
         self.gate_requests.append(messages)
-        # Unsure by default, so that the written check runs too.
-        answer = next(self.gates) if self.gates is not None else {"A": 0.88}
+        answer = next(self.gates) if self.gates is not None else unsure(messages)
         if isinstance(answer, Exception):
             raise answer
         return LetterResponse(answer, 100, {"completion_tokens": 1})
@@ -731,22 +737,76 @@ def test_compare_sends_each_lesson_once():
     assert [result[key]["note"] for key in ("lesson-1", "lesson-2")] == ["note-a", "lesson-1"]
 
 
+@pytest.mark.parametrize(
+    "gates,expected",
+    [
+        ([{"A": 0.5}], {"action": "strengthen", "note": "note-a"}),
+        ([{"A": 0.49}], {"action": "add", "reason": "gate_same: 0.49"}),
+        ([{}, {"A": 0.5}], {"action": "strengthen", "note": "note-a"}),
+        ([{}, {}], {"action": "undecided"}),
+    ],
+)
+def test_a_strengthen_needs_the_same_main_statement(gates, expected):
+    note = "The notebook for setup is blue."
+    notes = [{"note_id": "note-a", "scope": "project", "statement": note}]
+    fake = Fake({"decisions": [compare_answer(both_true="yes")]}, gates=gates)
+    miner = Miner(fake)
+    result = miner.compare([valid_lesson()], notes)["lesson-1"]
+    if expected["action"] == "strengthen":
+        assert result.pop("reason").startswith("Note: ")
+    assert result == expected
+    assert [call["step"] for call in miner.calls] == ["compare"] + ["gate_same"] * len(gates)
+    system, user = fake.gate_requests[0]
+    assert system["content"] == learning_miner_gate.SAME_PROMPT
+    assert json.loads(user["content"]) == {"note": note, "lesson": RULE}
+
+
+def test_the_same_question_shows_the_text_of_a_target_lesson():
+    earlier = {**valid_lesson(), "id": "prior", "lesson": "The notebook for setup is blue."}
+    fake = Fake({"decisions": [compare_answer(both_true="yes")]}, gates=[{"A": 0.9}])
+    result = Miner(fake).compare([valid_lesson()], [], [earlier])
+    assert result["lesson-1"]["note"] == "prior"
+    [(_, user)] = fake.gate_requests
+    assert json.loads(user["content"]) == {"note": earlier["lesson"], "lesson": RULE}
+
+
+def group_answer(both_true, newer):
+    def reply(payload, schema):
+        note = payload["notes"][0]["id"]
+        return {"decisions": [compare_answer(note=note, both_true=both_true, newer=newer)]}
+
+    return reply
+
+
 def test_strongest_group_answer_wins():
     notes = [
         {"note_id": f"note-{i}", "scope": "project", "statement": RULE * 100} for i in range(16)
     ]
-
-    def answer(both_true, newer):
-        def reply(payload, schema):
-            note = payload["notes"][0]["id"]
-            return {"decisions": [compare_answer(note=note, both_true=both_true, newer=newer)]}
-
-        return reply
-
-    fake = Fake(answer("yes", "no"), answer("no", "yes"), *[add] * 6)
+    fake = Fake(group_answer("yes", "no"), group_answer("no", "yes"), *[add] * 6)
     result = Miner(fake).compare([valid_lesson()], notes)
     assert len(fake.requests) >= 2
     assert result["lesson-1"]["action"] == "update"
+    # The strengthen of the first group is not used, so nothing asks about it.
+    assert not fake.gate_requests
+
+
+@pytest.mark.parametrize("second,action", [(0.6, "strengthen"), (0.2, "add")])
+def test_a_rejected_match_leaves_the_match_of_another_group(second, action):
+    notes = [
+        {"note_id": f"note-{i}", "scope": "project", "statement": f"{i} " + RULE * 100}
+        for i in range(16)
+    ]
+    same = group_answer("yes", "no")
+    fake = Fake(same, same, *[add] * 6, gates=[{"A": 0.1}, {"A": second}])
+    result = Miner(fake).compare([valid_lesson()], notes)["lesson-1"]
+    assert result["action"] == action
+    asked = [json.loads(user["content"])["note"] for _, user in fake.gate_requests]
+    assert len(set(asked)) == 2
+    if action == "strengthen":
+        texts = {note["note_id"]: note["statement"] for note in notes}
+        assert texts[result["note"]] == asked[1]
+    else:
+        assert result == {"action": "add", "reason": "gate_same: 0.20"}
 
 
 @pytest.fixture
@@ -1543,7 +1603,7 @@ def test_judge_verdict(fields, reason, harness):
     assert miner.check_results[lesson["id"]] == {
         "outcome": "missing",
         "gate_useful": 0.88,
-        "gate_supported": 0.88,
+        "gate_supported": 0.9,
         "gate_added": 0.88,
     }
     assert [call["step"] for call in miner.calls] == [
@@ -1578,10 +1638,11 @@ GATE_STEPS = ["gate_useful", "gate_supported", "gate_added"]
 @pytest.mark.parametrize(
     "gates,expected,scores,steps",
     [
-        ([{"A": 0.45}, {"A": 0.85}, {"A": 0.5}], "kept", (0.45, 0.85, 0.5), GATE_STEPS),
+        ([{"A": 0.45}, {"A": 0.9}, {"A": 0.7}], "kept", (0.45, 0.9, 0.7), GATE_STEPS),
         ([{"A": 0.44}], "useful", (0.44, None, None), GATE_STEPS[:1]),
         ([{"A": 1.0}, {"B": 1.0}], "supported", (1.0, 0.0, None), GATE_STEPS[:2]),
-        ([{"A": 1.0}, {"A": 1.0}, {"A": 0.49}], "added", (1.0, 1.0, 0.49), GATE_STEPS),
+        ([{"A": 1.0}, {"A": 0.89}], "supported", (1.0, 0.89, None), GATE_STEPS[:2]),
+        ([{"A": 1.0}, {"A": 1.0}, {"A": 0.69}], "added", (1.0, 1.0, 0.69), GATE_STEPS),
         ([ProviderError("invalid"), {}], "missing", (None, None, None), GATE_STEPS[:1] * 2),
         (
             [{"A": 1.0}, {"A": 1.0}, {}, {}],
@@ -1608,7 +1669,7 @@ def test_one_token_gate(gates, expected, scores, steps):
         reason = "supported" if expected == "added" else expected
         assert miner.rejected == {"check_" + reason: 1}
     if expected == "added":
-        assert verdict["reason"] == f"gate_added: 0.49 | {RULE}"
+        assert verdict["reason"] == f"gate_added: 0.69 | {RULE}"
     if expected in ("useful", "supported"):
         assert verdict["reason"] == f"gate_{expected}: {verdict['gate_' + expected]:.2f}"
     payload = json.loads(fake.gate_requests[0][1]["content"])
