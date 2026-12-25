@@ -887,7 +887,9 @@ use the session ID in their event payload. Contribution settings are unchanged.
 Root-scoped fetches cannot read another project's note. Superseded, excluded and forgotten facts remain
 out of current recall after repeated scans and warm-cache requests.
 
-Jobs have leases, attempts, retry times and visible exhaustion. Every model
+Jobs have leases, attempts, retry times and visible exhaustion. A job that
+meets a locked database goes back with `DatabaseLocked`, waits
+`worker.retry_delay` seconds and keeps its attempt. Every model
 call reserves persistent request, token, time and cost capacity first.
 Uncertain failures retain their reservation. Extraction progress is saved
 between windows so recovery does not process a completed prefix again.

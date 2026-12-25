@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import socket
+import sqlite3
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +25,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from threading import Event, Timer
 
+from . import db
 from .learning import (
     SOURCES_CHANGED,
     BudgetExceeded,
@@ -225,6 +227,14 @@ UNAVAILABLE_MAX_DELAY = 900.0
 PROBE_TIMEOUT_SECONDS = 20.0
 # Provider errors where no answer came back from the provider.
 _NO_ANSWER_ERRORS = frozenset({"Provider:unavailable", "Provider:timeout", "Provider:transport"})
+
+
+# NOBLIVION-296: the return of a job needs the write lock too. The refused write and
+# each try wait the busy timeout (5 seconds): together 28 seconds, less than the 30
+# seconds that a lease has left after the longest model call. If all tries fail, the
+# lease expires, which counts an attempt.
+LOCKED_RETURN_TRIES = 4
+LOCKED_RETURN_PAUSE = 1.0
 
 
 def provider_answered(result: dict) -> bool:
@@ -1231,6 +1241,7 @@ class LearningWorker:
         self.worker_id = worker_id or "learning-" + uuid.uuid4().hex
         self.allowed_scopes = allowed_scopes
         self.stop: Event | None = None
+        self._leased: tuple[str, str] | None = None  # id and lease token of the current job
 
     def run_once(self) -> dict:
         """Run one job. A lost lease is normal, not a pass failure.
@@ -1240,8 +1251,15 @@ class LearningWorker:
         and the job state stays with whoever owns it now.
         """
         provider = self.provider
+        self._leased = None
         try:
-            return self._run_once()
+            try:
+                return self._run_once()
+            except sqlite3.Error as exc:
+                # Also a write of an error handler in _run_once can end here.
+                if self._leased is None or not db.is_locked(exc):
+                    raise
+                return self._locked_defer(*self._leased)
         except LeaseLost:
             LOG.info("learning job lease lost; the job is no longer this worker's")
             return {"status": "lease_lost"}
@@ -1301,7 +1319,7 @@ class LearningWorker:
         )
         if job is None:
             return {"status": "idle"}
-        ident, lease = job["id"], job["lease_token"]
+        ident, lease = self._leased = job["id"], job["lease_token"]
         if (
             self.allowed_scopes is not None
             and (job["project"], job["root"]) not in self.allowed_scopes
@@ -1546,6 +1564,8 @@ class LearningWorker:
             )
             return {"status": "deferred", "job_id": ident, "error": "BudgetExceeded"}
         except Exception as exc:
+            if db.is_locked(exc):
+                raise  # run_once gives the job back
             # Error class is enough for operational diagnosis without persisting
             # a provider error body, credentials, or raw conversation fragments.
             # A LearningError carries fixed text, so its message is kept too:
@@ -1563,6 +1583,23 @@ class LearningWorker:
                 permanent=permanent,
             )
             return {"status": "failed", "job_id": ident, "error": reason, "permanent": permanent}
+
+    def _locked_defer(self, ident, lease):
+        """The database was locked: give the job back with its attempt (NOBLIVION-296).
+
+        A job whose results are saved holds no lease, so defer raises LeaseLost for it.
+        """
+        error = "DatabaseLocked"
+        for left in reversed(range(LOCKED_RETURN_TRIES)):
+            try:
+                self.ledger.defer(ident, lease, retry_delay=self.settings.retry_delay, error=error)
+                break
+            except sqlite3.Error as exc:
+                if not left or not db.is_locked(exc):
+                    raise
+            time.sleep(LOCKED_RETURN_PAUSE)
+        LOG.warning("the database was locked; the learning job waits and keeps its attempt")
+        return {"status": "deferred", "job_id": ident, "error": error}
 
     def _bounded_defer(self, ident, lease, error):
         """Defer by one hour; past MAX_RETURNED_DEFERRALS the attempt counts."""

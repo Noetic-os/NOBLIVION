@@ -165,6 +165,19 @@ def _set_wal(conn: sqlite3.Connection) -> None:
         time.sleep(0.01)
 
 
+def is_locked(exc: BaseException) -> bool:
+    """True for SQLITE_BUSY and SQLITE_LOCKED only: another connection holds a lock.
+
+    Python 3.11 and later give the error code. Before that only the message tells.
+    """
+    if not isinstance(exc, sqlite3.Error):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xFF in (5, 6)  # the low byte is the primary code
+    return " is locked" in str(exc)
+
+
 @contextmanager
 def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """One ``BEGIN IMMEDIATE`` transaction: the write lock is taken at the start."""
