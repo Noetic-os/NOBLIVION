@@ -117,6 +117,12 @@ windows, with about 4,000 output tokens per call, about 79% of them thinking
   answers of such a job in memory, so the next run does not ask for them again.
   They are never written to the store and are dropped when the job is over or
   the store stops.
+- The new miner reads the newest session text first, by the date of the text and
+  not by the time of its capture. The parts of one session stay in the order of
+  their text, at the place of its newest part. So with a backlog the oldest text
+  waits longest, and automatic pruning (off by default) can drop it unread. The
+  old miner reads in the order of capture. The order follows the setting, also
+  when the old miner runs because the server lacks a feature.
 - You can change the setting while jobs wait. The new miner ignores the saved
   progress of the old one, and the old miner goes on from its own progress.
 
@@ -221,10 +227,13 @@ learning behaves as before and makes no extra request.
   to claim jobs in creation order. With no schedule, or for a manual run
   with a plain ledger, jobs also run in creation order. The quota is the
   share times the actual window length in seconds times the number of worker
-  loops. It includes the elapsed time of merge model calls, capped at each
-  call's reserved time. While quota remains, one merge takes priority over
-  other work. When the quota is used, a merge runs only if no other job is
-  due. A running merge then gives back its lease before its next model call
+  loops. With the new miner the read jobs run newest text first instead. The
+  quota does not change, and where jobs run in creation order, a merge still
+  runs before each read job that is younger than the merge. The quota includes
+  the elapsed time of merge model calls, capped at each call's reserved time.
+  While quota remains, one merge takes priority over other work.
+  When the quota is used, a merge runs only if no other job is due.
+  A running merge then gives back its lease before its next model call
   if other work is due. It keeps its completed calls and returns its attempt,
   without increasing its deferral count. Eligible merge jobs run in order of
   their last update, oldest first, so folders take turns. Each folder may
@@ -338,6 +347,27 @@ Add `--date YYYY-MM-DD` to select a date and `--json` for JSON output.
 If the report is missing, the command reads the ledger for the closed window
 without writing a report or making a model call.
 
+### Undo a night
+
+`noblivion learning undo-night --date YYYY-MM-DD` shows what the new miner
+changed in one night. The date is the date in the morning report. The command
+only counts; add `--apply` to undo the changes. Back up the database first,
+because no command brings an undone lesson back.
+
+- A note that the night added is withdrawn. A note that the night updated or
+  strengthened gets its earlier text, category, quotes, when, why and questions
+  back. Each undo is a new revision, so the history stays. The store then updates
+  the note files and the index.
+- A note that a person, the old miner or a later night changed after that night
+  is not touched. The output lists it under `changed_later`. To undo more than one
+  night, start with the latest one.
+- A second undo of the same night changes nothing (`already_undone`).
+- The night runs from its window start to the next window start, because the last
+  job can save a little after the window end. The command uses the current
+  `schedule` of `learning.json`; the output shows the times `from` and `until`.
+- The new miner does not read the text of that night again. Conflicts and changes
+  of the old miner stay as they are.
+
 ### Batch learning per session
 
 By default the worker runs one extraction job per capture. A new job also takes
@@ -424,7 +454,8 @@ Limits to know:
 - A later job runs when it holds skipped text that no older job holds. It then
   also reads the skipped text that the older jobs hold, so that text is read
   twice. A store with the flag off reads it twice as well.
-- The claim keeps its order: the oldest due job first. An item is made when it
+- The claim keeps its order: the oldest due job first, or the newest text first
+  with the new miner. With the old miner, an item is made when it
   is planned, so it waits behind the older capture jobs that hold work, and
   behind consolidation and draft jobs. Items do not go first, because a stream
   of new items would then hold back the jobs with work without end.

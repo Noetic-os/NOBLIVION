@@ -10,7 +10,7 @@ import re
 import sqlite3
 import sys
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from noblivion import config, db
@@ -124,6 +124,20 @@ def _parser() -> argparse.ArgumentParser:
                 help="exclude matching facts and protect active notes with shared sources "
                 "(default: preview)",
             )
+    undo = commands.add_parser(
+        "undo-night",
+        help="undo the note changes that the new miner made in one night",
+        description="Preview or undo the note changes of the new miner in one night. An added "
+        "note is withdrawn; a changed note gets its earlier revision back. A note that changed "
+        "later is listed and stays as it is.",
+    )
+    undo.add_argument(
+        "--date",
+        type=date.fromisoformat,
+        required=True,
+        help="the morning on which the night ended (YYYY-MM-DD)",
+    )
+    undo.add_argument("--apply", action="store_true", help="undo; without it only count")
     night = commands.add_parser("night-report")
     night.add_argument("--date", type=date.fromisoformat)
     night.add_argument("--json", action="store_true")
@@ -146,14 +160,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "noise-scan":
         return _noise_scan(path, args)
     try:
-        if args.command in {"exclude-injected", "exclude-noise-facts"} and not args.apply:
+        if (
+            args.command in {"exclude-injected", "exclude-noise-facts", "undo-night"}
+            and not args.apply
+        ):
             conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
         else:
             conn = db.open_db(path, allow_migrate=False)
         try:
             ledger = LearningLedger(conn)
-            result = _run(ledger, args)
+            if args.command == "undo-night":
+                result = _undo_night(ledger, path.parent, args)
+            else:
+                result = _run(ledger, args)
             if args.command == "status":
                 from noblivion.learning_runtime import settings_report
 
@@ -224,6 +244,29 @@ def _night_report(path: Path, args: argparse.Namespace) -> int:
         end="\n" if args.json else "",
     )
     return 0
+
+
+def _undo_night(ledger: LearningLedger, data_dir: Path, args: argparse.Namespace) -> dict:
+    """The night runs from its window start to the next one: a job whose last call runs
+    at the window end saves its lessons a little later (NOBLIVION-296)."""
+    from noblivion.learning_runtime import load_settings
+    from noblivion.learning_schedule import local_now, morning_window, schedule_options
+    from noblivion.learning_undo import undo_night
+
+    options = schedule_options(load_settings(data_dir))
+    if options is None:
+        raise LearningError("no learning window")
+    start, end = morning_window(options, args.date)
+    if end > local_now().timestamp():
+        raise LearningError("learning window is not closed")
+    until, _ = morning_window(options, args.date + timedelta(days=1))
+    return {
+        "dry_run": not args.apply,
+        "from": datetime.fromtimestamp(start).isoformat(),
+        "until": datetime.fromtimestamp(until).isoformat(),
+        **undo_night(ledger, start, until, apply=args.apply),
+        "message": "The new miner does not read the text of this night again.",
+    }
 
 
 def _batch_report(path: Path, args: argparse.Namespace) -> int:

@@ -16,6 +16,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -601,6 +602,7 @@ class LearningLedger:
         window_start: float | None = None,
         merge_quota: float = 0,
         scopes=None,
+        newest_first: bool = False,
     ) -> dict[str, Any] | None:
         """Lease the oldest due job. ``batch`` (NOBLIVION-267) first plans one batch
         item per session with unstarted work and skips the per-capture jobs that
@@ -609,7 +611,8 @@ class LearningLedger:
         NOBLIVION-269: a consolidate job waits while another one on its folder is
         leased, and, with ``window_start``, while one on its folder finished at or
         after that time. Leasing one cancels the copies that have not started.
-        NOBLIVION-294: reserve part of the window for merges, rotating folders."""
+        NOBLIVION-294: reserve part of the window for merges, rotating folders.
+        NOBLIVION-296: ``newest_first`` changes the order of the read jobs only."""
         validate_text(worker_id, "worker_id")
         if lease_seconds <= 0 or max_attempts < 1:
             raise LearningError("invalid lease limits")
@@ -632,7 +635,7 @@ class LearningLedger:
                 learning_batch.drop_read_items(self.conn, now)
                 learning_batch.plan(self.conn, now)
                 waiting = learning_batch.superseded_ids(self.conn)
-            order = "created_at,id"
+            order, merge_first = "created_at,id", None
             if window_start is not None and merge_quota > 0:
                 merge_first = self.merge_time(window_start, now) < merge_quota and not (
                     self.conn.execute(
@@ -649,6 +652,9 @@ class LearningLedger:
                 "AND attempts<? ORDER BY " + order,
                 (now, max_attempts),
             ).fetchall()
+            if newest_first:
+                due = [row for row in rows if row["id"] not in waiting]
+                rows = self._newest_first(due, merge_first)
             for row in rows:
                 if row["id"] in waiting:
                     continue
@@ -700,6 +706,35 @@ class LearningLedger:
                 )
                 return result
         return None
+
+    def _newest_first(self, rows: list[sqlite3.Row], merge_first: bool | None) -> list[sqlite3.Row]:
+        """Put the read jobs with the newest text first (NOBLIVION-296).
+
+        Jobs of one session stay in the order of their text, at the place of its newest
+        job. Another job still runs before each read job that is younger than itself. With
+        a reserved share, ``merge_first`` puts all merges first or last, as before.
+        """
+        reads, newest = [], {}
+        for row in rows:
+            if row["kind"] == "extract":
+                session = (row["project"], row["root"], row["session_id"])
+                date, seq = learning_ranges.newest_text(self.conn, row["id"])
+                newest[session] = max(date, newest.get(session, 0.0))
+                reads.append((session, seq, row))
+        reads.sort(key=lambda read: (-newest[read[0]], *read[:2]))
+        others = deque(row for row in rows if row["kind"] != "extract")
+
+        def goes_first(other, read) -> bool:
+            if merge_first is not None and other["kind"] == "consolidate":
+                return merge_first
+            return other["created_at"] < read["created_at"]
+
+        ordered = []
+        for *_, read in reads:
+            while others and goes_first(others[0], read):
+                ordered.append(others.popleft())
+            ordered.append(read)
+        return [*ordered, *others]
 
     def merge_time(self, window_start: float, now: float) -> float:
         """Model seconds used by merges since the window opened (NOBLIVION-294)."""
@@ -2277,7 +2312,7 @@ class LearningLedger:
         )
         snapshot = dict(note)
         snapshot["details"] = {
-            key: decision[key] for key in ("correction", "proof") if key in decision
+            key: decision[key] for key in ("correction", "proof", "restored") if key in decision
         }
         self.conn.execute(
             "INSERT INTO learning_revisions(note_id,revision,action,snapshot,created_at,"
@@ -2325,7 +2360,9 @@ class LearningLedger:
             (db.utc_now(), rev, db.utc_now(), note["project"], note["root"], note["path"]),
         )
 
-    def _set_status(self, row: sqlite3.Row, status: str) -> None:
+    def _set_status(self, row: sqlite3.Row, status: str, *, undo: bool = False) -> None:
+        """``undo`` marks the undo of an added note: it restores revision 0, no note."""
+        snapshot = {"status": status, **({"details": {"restored": 0}} if undo else {})}
         revision = row["revision"] + 1
         self.conn.execute(
             "UPDATE learning_notes SET status=?,revision=?,updated_at=? WHERE note_id=?",
@@ -2334,7 +2371,13 @@ class LearningLedger:
         self.conn.execute(
             "INSERT INTO learning_revisions(note_id,revision,action,snapshot,created_at) "
             "VALUES (?,?,?,?,?)",
-            (row["note_id"], revision, status, canonical_json({"status": status}), time.time()),
+            (
+                row["note_id"],
+                revision,
+                "undo" if undo else status,
+                canonical_json(snapshot),
+                time.time(),
+            ),
         )
         self._queue(row["note_id"], revision, "remove")
         self._invalidate(row)

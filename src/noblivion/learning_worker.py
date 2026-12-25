@@ -1290,17 +1290,15 @@ class LearningWorker:
         failure means no provider call occurs.
         """
         cfg = self.settings
-        if self.batch:
-            job = self.ledger.claim(
-                self.worker_id,
-                lease_seconds=cfg.lease_seconds,
-                max_attempts=cfg.max_attempts,
-                batch=True,
-            )
-        else:
-            job = self.ledger.claim(
-                self.worker_id, lease_seconds=cfg.lease_seconds, max_attempts=cfg.max_attempts
-            )
+        options = {"batch": True} if self.batch else {}
+        if self.miner == "new":
+            options["newest_first"] = True
+        job = self.ledger.claim(
+            self.worker_id,
+            lease_seconds=cfg.lease_seconds,
+            max_attempts=cfg.max_attempts,
+            **options,
+        )
         if job is None:
             return {"status": "idle"}
         ident, lease = job["id"], job["lease_token"]
