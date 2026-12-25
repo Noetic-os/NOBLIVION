@@ -1050,3 +1050,23 @@ def test_an_item_is_claimed_before_a_younger_job_of_another_session(ledger):
     assert ledger.conn.execute(
         "SELECT session_id,created_at FROM learning_jobs WHERE id=?", (first["id"],)
     ).fetchone()[:] == ("s1", 10.0)
+
+
+def test_a_claim_finds_the_text_of_a_job_by_its_number(ledger):
+    """Without ``seq>0`` SQLite reads all text of the session, and the claim holds the
+    write lock for seconds on a large store (NOBLIVION-296)."""
+    for number in (1, 2):
+        ledger.capture_batch(payload(number))
+    sent = []
+    ledger.conn.set_trace_callback(sent.append)
+    with db.write_tx(ledger.conn):
+        learning_batch.drop_read_items(ledger.conn, time.time())
+        learning_batch.plan(ledger.conn, time.time())
+        learning_batch.superseded_ids(ledger.conn)
+    ledger.conn.set_trace_callback(None)
+    reads = [sql for sql in sent if sql.startswith("SELECT") and "learning_sources" in sql]
+    assert len(reads) == 4
+    for sql in reads:
+        plan = [row[3] for row in ledger.conn.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert any("learning_sources_seq" in step for step in plan), sql
+        assert not any("learning_sources_scope" in step for step in plan), sql

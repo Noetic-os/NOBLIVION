@@ -46,11 +46,12 @@ _FALLBACK = (
     "AND xr.source_client=r.source_client AND xr.last_seq>" + _WATERMARK + ")"
 )
 
-# An eligible source ``s`` in the range ``r`` of a job.
+# An eligible source ``s`` in the range ``r`` of a job. A range starts at 1 or later, so
+# ``seq>0`` changes no result: it lets SQLite use the index learning_sources_seq.
 _SOURCE_IN_R = (
     "SELECT 1 FROM learning_sources s WHERE s.project=r.project AND s.root=r.root "
     "AND s.session_id=r.session_id AND s.source_client=r.source_client "
-    "AND s.status='eligible' AND s.seq BETWEEN r.first_seq AND r.last_seq"
+    "AND s.status='eligible' AND s.seq BETWEEN r.first_seq AND r.last_seq AND s.seq>0"
 )
 # A pending extract job ``j`` that holds no saved work: no extraction page, no
 # window position, no continuation, no decision and no partial-work key in its
@@ -227,7 +228,8 @@ def _plan_session(conn, key: tuple, now: float) -> str | None:
     newest = max(last for _, last in open_ranges)
     sources = conn.execute(
         "SELECT seq,length(content) size FROM learning_sources WHERE project=? AND root=? "
-        "AND session_id=? AND source_client=? AND status='eligible' AND seq>? AND seq<=? "
+        "AND session_id=? AND source_client=? AND status='eligible' AND seq>0 "
+        "AND seq>? AND seq<=? "
         "ORDER BY seq",
         (*key, mark, newest),
     ).fetchall()
