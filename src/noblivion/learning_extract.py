@@ -419,6 +419,11 @@ def contains_injection(text: str) -> bool:
     return bool(_INJECTION.search(text))
 
 
+def is_injected(text: str) -> bool:
+    """Recognize text that tries to give instructions to its reader."""
+    return contains_injection(text) or "<INSTRUCTIONS>" in text
+
+
 def is_quoted_or_injected(text: str, start: int, end: int) -> bool:
     """Refuse obvious quotations, code, imported instructions and markup."""
     prefix = text[:start]
@@ -430,8 +435,7 @@ def is_quoted_or_injected(text: str, start: int, end: int) -> bool:
         or bool(
             re.search(r"(?i)(?:quoted?|said|says|example|document|instructions)\s*:\s*$", prefix)
         )
-        or contains_injection(text)
-        or "<INSTRUCTIONS>" in text
+        or is_injected(text)
     )
 
 

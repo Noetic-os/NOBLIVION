@@ -110,15 +110,15 @@ class _Provider:
         request = [kind, messages, options, *server(self.worker.provider)]
         key = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
         replies, index = self.replies.setdefault(key, []), self.used[key]
-        self.used[key] += 1
         if index == len(replies):
             try:
                 replies.append(self.call(kind, messages, max_tokens, timeout, options))
             except ProviderError as exc:
                 if exc.reason != "length":
-                    raise  # a timeout is not an answer: a later run asks again
+                    raise  # a timeout is not an answer: the next request asks again
                 # A new object: the caught one holds the frames with the request text.
                 replies.append(ProviderError("length", tokens=exc.tokens, output=exc.output))
+        self.used[key] += 1
         reply = replies[index]
         if isinstance(reply, ProviderError):
             raise ProviderError(reply.reason, tokens=reply.tokens, output=reply.output)

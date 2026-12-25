@@ -365,6 +365,35 @@ def test_the_miner_itself_handles_a_long_or_slow_answer(store, reason):
     assert notes(store) == [] and len(model.sent) == 1
 
 
+@pytest.mark.parametrize("last", range(2, 9))
+def test_one_timeout_on_a_live_server_is_asked_again(store, last):
+    """Calls 2 to 8 are the gate questions, the checks, the questions and the comparison."""
+    with_note(store)
+    model = Model(lambda number, kind: ProviderError("timeout") if number == last else None)
+    result = run(store, model)
+    assert result["status"] == "done", result
+    assert model.sent[last - 1] in model.sent[last:]
+    assert [item["action"] for item in result["results"]] == ["strengthen"]
+
+
+def test_a_server_that_hangs_in_a_job_is_an_outage_at_the_second_timeout(store):
+    capture(store, 1, RULE)
+    memory = MinerMemory()
+    model = Model(lambda number, kind: ProviderError("timeout") if number >= 2 else None)
+    model.probe = lambda *, timeout: False
+    seen = []
+
+    def wrap(ledger):
+        # The read settled just before the first timeout, but not before the second.
+        ledger.provider_answered_since = lambda since: seen.append(since) or len(seen) == 1
+
+    result = run(store, model, memory=memory, wrap=wrap)
+    assert (result["status"], result["error"]) == ("deferred", "Provider:unavailable")
+    assert job(store)["attempts"] == 0 and len(model.sent) == 3
+    assert run(store, Model(), memory=memory)["status"] == "done"
+    assert notes(store) == [RULE]
+
+
 @pytest.mark.parametrize("answers,status", [(True, "done"), (False, "deferred")])
 def test_a_timeout_of_a_server_that_is_down_is_an_outage(store, answers, status):
     capture(store, 1, RULE)

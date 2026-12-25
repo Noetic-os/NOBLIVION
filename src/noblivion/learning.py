@@ -24,7 +24,12 @@ from typing import Any
 
 from noblivion import db, learning_batch, learning_ranges
 
-from .learning_extract import FACT_GATE_CONTRACT, is_noise_fact, is_noise_note
+from .learning_extract import (
+    FACT_GATE_CONTRACT,
+    is_noise_fact,
+    is_noise_note,
+    is_quoted_or_injected,
+)
 from .learning_values import LearningError as LearningError
 from .learning_values import SemanticSnapshotChanged as SemanticSnapshotChanged
 from .learning_values import canonical_json, text_hash, validate_safe_text, validate_text
@@ -2056,6 +2061,14 @@ class LearningLedger:
             result = leave("conflict", comparison.get("reason") or "explicit resolution required")
         elif action == "update" and (row["root"], row["scope"]) != (job["root"], lesson["scope"]):
             result = leave("conflict", "the target has another folder or scope")
+        elif action == "update" and row["category"] == "proven_fix":
+            result = leave("conflict", "the update has no proof from before and after")
+        elif (
+            action == "update"
+            and row["category"] in {"preference", "workflow", "decision"}
+            and lesson["category"] not in {"preference", "workflow", "decision"}
+        ):
+            result = leave("conflict", "the target is a rule that the user typed")
         elif action == "update":
             lesson["logical_key"] = row["logical_key"]
             result = self._write_note(lesson, *scope, row, "update", **change)
@@ -2067,11 +2080,13 @@ class LearningLedger:
                 ref
                 for ref in lesson["evidence"]
                 if (ref["source_id"], ref["start"], ref["end"]) not in known
+                # The merge and the proof check refuse such a quote.
+                and not self._quoted(ref)
             ][: max(0, MAX_NOTE_QUOTES - len(known))]
             if row["root"] != job["root"]:
                 result = leave("unchanged", "the target belongs to another folder")
             elif not new:
-                result = leave("unchanged", "the note has these quotes or the most quotes")
+                result = leave("unchanged", "no new quote that the note can take")
             else:
                 stronger = {
                     **previous,
@@ -2093,6 +2108,13 @@ class LearningLedger:
         validate_safe_text(canonical_json(decision))
         self._record_decision(job, decision, result)
         return result
+
+    def _quoted(self, ref: dict[str, Any]) -> bool:
+        """Whether the quote stands in quoted text, in code or in an injected source."""
+        [content] = self.conn.execute(
+            "SELECT content FROM learning_sources WHERE id=?", (ref["source_id"],)
+        ).fetchone()
+        return is_quoted_or_injected(content, ref["start"], ref["end"])
 
     def _text_changed(self, note_id: str, revision: int) -> bool:
         """Whether a later revision did more than add quotes to the note."""

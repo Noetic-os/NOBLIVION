@@ -21,6 +21,7 @@ from . import db
 from .learning_extract import (
     contains_authority,
     contains_injection,
+    is_injected,
     is_noise_fact,
     is_noise_note,
     is_quoted_or_injected,
@@ -127,8 +128,13 @@ class ConsolidationLedger:
         self.conn = ledger.conn
         self.settings = settings or ConsolidationSettings()
 
-    def validate_supports(self, references, project, root, *, session_id=None):
-        """Reference integrity is deterministic; it is not a semantic verdict."""
+    def validate_supports(
+        self, references, project, root, *, session_id=None, allow_miner_quotes=False
+    ):
+        """Reference integrity is deterministic; it is not a semantic verdict.
+
+        ``allow_miner_quotes`` accepts quoted text that the new miner saved for the note.
+        """
         if (
             not isinstance(references, list)
             or not 1 <= len(references) <= self.settings.max_supports
@@ -175,7 +181,11 @@ class ConsolidationLedger:
                 ).fetchone()
             )
             source["metadata"] = json.loads(source["metadata"])
-            if is_quoted_or_injected(source["content"], exact["start"], exact["end"]):
+            if is_quoted_or_injected(source["content"], exact["start"], exact["end"]) and not (
+                allow_miner_quotes
+                and not is_injected(source["content"])
+                and self._miner_quote(note["note_id"], exact)
+            ):
                 # A lesson of the new miner may quote such text (NOBLIVION-296). Drop the
                 # one claim that uses the quote, not the merge job.
                 raise ProposalRejected("quoted or injected claim support")
@@ -199,6 +209,16 @@ class ConsolidationLedger:
             )
             validated.append(item)
         return validated
+
+    def _miner_quote(self, note_id, ref):
+        """Whether the new miner saved this quote, in any revision: an undo copies quotes."""
+        return self.conn.execute(
+            "SELECT 1 FROM learning_evidence e JOIN learning_revisions r "
+            "ON r.note_id=e.note_id AND r.revision=e.revision "
+            "WHERE e.note_id=? AND e.source_id=? AND e.start=? AND e.end=? AND r.miner='new' "
+            "LIMIT 1",
+            (note_id, ref["source_id"], ref["start"], ref["end"]),
+        ).fetchone()
 
     @staticmethod
     def compact_support(ref):
@@ -752,7 +772,9 @@ class ConsolidationLedger:
                 continue
             refs = self.note_supports(note)
             try:
-                self.validate_supports(refs, project, root, session_id=session_id)
+                self.validate_supports(
+                    refs, project, root, session_id=session_id, allow_miner_quotes=True
+                )
             except LearningError:
                 continue
             items.append(
