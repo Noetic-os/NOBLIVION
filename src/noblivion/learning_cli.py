@@ -209,7 +209,7 @@ def _night_report(path: Path, args: argparse.Namespace) -> int:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA query_only=ON")
                 with db.read_tx(conn):
-                    result = night_report(conn, start, end, scopes)
+                    result = night_report(conn, start, end, scopes, settings.get("miner", "new"))
             finally:
                 conn.close()
     except (LearningError, sqlite3.Error, OSError, ValueError) as exc:

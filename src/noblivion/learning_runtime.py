@@ -58,6 +58,7 @@ def load_settings(data_dir: Path) -> dict:
     value["enabled"] = bool(scopes) and value.get("enabled", True)
     if value["enabled"]:
         try:
+            miner_option(value)
             worker_options(value)
             probe_options(value)
             schedule_options(value)
@@ -65,7 +66,8 @@ def load_settings(data_dir: Path) -> dict:
         except ShareTooSmall:
             log.warning(
                 "budget.max_busy_share allows less than one call of worker.timeout_seconds "
-                "an hour; learning is off. Raise the share or lower the timeout"
+                "(at least 300 s with the new miner) an hour; learning is off. Raise the "
+                "share, lower the timeout or select the old miner"
             )
             value["enabled"] = False
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
@@ -417,6 +419,8 @@ class LearningPool:
         self.provider_unreachable_since: float | None = None
         # The lease owner of each worker loop this pool started (NOBLIVION-248).
         self.worker_ids: set[str] = set()
+        # NOBLIVION-296: the MinerMemory of all loops, from the first loop on.
+        self.memory = None
         self._threads: dict[int, threading.Thread] = {}
         self._last_prune = float("-inf")
 
@@ -430,7 +434,7 @@ class LearningPool:
                 self.budget, self.lease_seconds = budget, worker.lease_seconds
                 self.poll_seconds = worker.poll_seconds
                 self.max_attempts = worker.max_attempts
-                self.call_seconds = worker.timeout_seconds
+                self.call_seconds = call_seconds(settings, worker)
                 self.retry_delay = worker.retry_delay
                 self._set_probe(probe_options(settings))
                 self.schedule = schedule_options(settings)
@@ -530,8 +534,11 @@ class LearningPool:
 
     def _work(self, index: int) -> None:
         """One worker loop. A loop above the current count ends after its job."""
+        from noblivion.learning_miner_worker import MinerMemory
         from noblivion.learning_worker import provider_answered
 
+        with self._in_flight_lock:
+            self.memory = self.memory or MinerMemory()
         worker_id = f"learning-{uuid.uuid4().hex}-{index}"
         self.worker_ids.add(worker_id)
         while not self.stop.is_set():
@@ -558,6 +565,7 @@ class LearningPool:
                         settings,
                         worker_id=worker_id,
                         embedding=getattr(self.store, "embedding", None),
+                        memory=self.memory,
                     )
             except Exception as exc:  # noqa: BLE001 - pending work survives this pass
                 log.error("learning pass failed: %s", type(exc).__name__)
@@ -686,6 +694,23 @@ def run(store) -> None:
         pool.shutdown(timeout=STOP_JOIN_SECONDS)
 
 
+def miner_option(settings: dict) -> str:
+    """The miner of the extract jobs: "new" (default) or "old" (NOBLIVION-296)."""
+    miner = settings.get("miner", "new")
+    if miner not in ("new", "old"):
+        raise ValueError("learning miner must be new or old")
+    return miner
+
+
+def call_seconds(settings: dict, worker) -> float:
+    """The longest time that one call reserves. The new miner sets its own timeout."""
+    if miner_option(settings) == "new":
+        from noblivion.learning_miner_worker import CALL_SECONDS
+
+        return max(worker.timeout_seconds, CALL_SECONDS)
+    return worker.timeout_seconds
+
+
 def worker_options(settings: dict):
     """Validate the local provider and finite limits without contacting a model."""
     from noblivion.learning import BudgetLimits
@@ -703,12 +728,11 @@ def worker_options(settings: dict):
         or budget.max_busy_share > 1
     ):
         raise ValueError("invalid learning budget")
-    # A call reserves worker.timeout_seconds. A cap that allows less than that in
+    # A call reserves call_seconds. A cap that allows less than that in
     # an hour (0 included) would refuse every call and say nothing.
-    if (
-        budget.max_busy_share < 1
-        and budget.max_busy_share * 3600 * max(1, budget.max_concurrency) < worker.timeout_seconds
-    ):
+    if budget.max_busy_share < 1 and budget.max_busy_share * 3600 * max(
+        1, budget.max_concurrency
+    ) < call_seconds(settings, worker):
         raise ShareTooSmall("budget.max_busy_share allows no call")
     return provider, worker, budget
 
@@ -719,11 +743,13 @@ def run_once(
     *,
     worker_id: str | None = None,
     embedding=None,
+    memory=None,
 ):
     """Construct an explicitly configured local worker; no provider fallback.
 
     ``embedding`` is the store's EmbeddingService for the semantic selection
     of extraction contract 3 (NOBLIVION-243), or None for keyword order.
+    ``memory`` is the MinerMemory that the worker loops share (NOBLIVION-296).
     """
     from noblivion.learning_worker import LearningWorker
 
@@ -734,6 +760,8 @@ def run_once(
         allowed_scopes={(s["project"], s["root"]) for s in settings["scopes"]},
         embedding=embedding,
         batch=batch_options(settings),
+        miner=miner_option(settings),
+        memory=memory,
     )
     return worker.run_once()
 

@@ -82,6 +82,7 @@ def write_settings(tmp_path, concurrency, **budget):
     if concurrency is not None:
         limits["max_concurrency"] = concurrency
     value = {
+        "miner": "old",  # the calls and limits of these tests are those of the old miner
         "scopes": [{"project": "demo", "root": "example", "memory_dir": str(memory)}],
         "provider": {
             "endpoint": "http://127.0.0.1:9/v1",

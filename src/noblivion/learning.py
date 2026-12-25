@@ -1884,8 +1884,9 @@ class LearningLedger:
         ``lessons`` and ``comparisons`` are ``kept`` and ``compare`` of ``Miner.run``.
         ``notes`` are the notes that the run compared with; their revisions fence each
         change. One transaction checks the lease, applies the lessons in order and marks
-        the job done, or changes nothing. A lesson whose target changed is left out
-        (action ``reject``) with a recorded reason. The result has one item per lesson.
+        the job done, or changes nothing. A lesson that fails its own validation, or whose
+        target changed, is left out (action ``reject``) with a recorded reason. The result
+        has one item per lesson.
         """
         if not isinstance(lessons, list) or len(lessons) > 512:
             raise LearningError("invalid lesson count")
@@ -1896,11 +1897,20 @@ class LearningLedger:
             targets = {note["note_id"]: (note["note_id"], note["revision"]) for note in notes}
             results = []
             for lesson in lessons:
-                checked = self._validate_lesson(lesson, job)
-                comparison = comparisons.get(lesson["id"])
-                if not isinstance(comparison, dict):
-                    raise LearningError("lesson has no comparison")
-                result = self._save_lesson(checked, comparison, targets, job)
+                self.conn.execute("SAVEPOINT lesson")
+                try:
+                    checked = self._validate_lesson(lesson, job)
+                    comparison = comparisons.get(lesson["id"])
+                    if not isinstance(comparison, dict):
+                        raise LearningError("lesson has no comparison")
+                    result = self._save_lesson(checked, comparison, targets, job)
+                except LearningError:
+                    # The text of the lesson can be the fault, so the record has none of it.
+                    self.conn.execute("ROLLBACK TO lesson")
+                    reason = "the lesson failed its validation"
+                    result = {"action": "reject", "note_id": None, "reason": reason}
+                    self._record_decision(job, {"action": "reject", "miner": "new"}, result)
+                self.conn.execute("RELEASE lesson")
                 if "revision" in result:
                     targets[lesson["id"]] = (result["note_id"], result["revision"])
                 results.append({"lesson_id": lesson["id"], **result})

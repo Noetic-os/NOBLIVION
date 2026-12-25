@@ -85,6 +85,41 @@ and kept no candidate. `"low"` kept 18 candidates on the first 11 of these
 windows, with about 4,000 output tokens per call, about 79% of them thinking
 (estimated from the text share). With that model, keep `"low"`.
 
+### The miner
+
+`miner` selects how a job reads a session. It is a top-level key beside
+`provider` and `budget`:
+
+```json
+"miner": "new"
+```
+
+- `"new"` (the default) writes each lesson in its own words, takes the proof
+  from the source text, checks the lesson in more than one request and compares
+  it with the closest notes. A lesson becomes a new note, adds its quotes to a
+  note (strengthened), replaces the text of a note, or is recorded as a conflict.
+- `"old"` is the miner of the earlier releases. Any other value turns learning
+  off with a warning in the store log.
+- Both miners use the same queue, lease, budget, night window, load probe, call
+  slots and report. Merge jobs run the same way with both.
+- The new miner sets its own limits: each call reserves 300 seconds and up to
+  8,192 output tokens, whatever `worker` says. It makes many short calls, often
+  several for each lesson, and a call of 5 seconds still uses 300 seconds of
+  `max_seconds`. The example budget above therefore permits one call a day:
+  raise `max_calls`, `max_seconds` and `max_tokens` first.
+- The model server must support token probabilities (`logprobs`) and a grammar
+  (`structured_outputs`). The first job after a start checks both with two short
+  calls. If one is missing, the old miner runs until the next start; the store
+  log and the morning report each say so in one line. A server that gives no
+  answer is not a missing feature: the job waits as for each outage.
+- A job that stops between two calls (window end, busy server, budget) keeps its
+  attempt and starts again from its first line. The store process keeps the
+  answers of such a job in memory, so the next run does not ask for them again.
+  They are never written to the store and are dropped when the job is over or
+  the store stops.
+- You can change the setting while jobs wait. The new miner ignores the saved
+  progress of the old one, and the old miner goes on from its own progress.
+
 ### Parallel model calls
 
 `budget.max_concurrency` sets how many worker loops the store runs, and so how
@@ -132,7 +167,7 @@ no worker.
   with no 5 second pause, also at `max_concurrency` 1.
 - At N worker loops, `max_calls` and `max_seconds` run out about N times
   faster in wall time. `max_seconds` charges at least `worker.timeout_seconds`
-  for each call, because each call reserves that time and a call that ends
+  (300 seconds for the new miner) for each call, because each call reserves that time and a call that ends
   sooner gives none of it back.
 - Jobs that add notes to one root at the same time see the notes of the other
   jobs appear. Such a job keeps its finished semantic comparisons. It compares
@@ -228,7 +263,8 @@ learning behaves as before and makes no extra request.
   slots that learning keeps busy over a rolling hour: the sum of the call
   seconds divided by 3600 times `max_concurrency`. A finished call counts its
   measured time, from reservation to settlement. An open call and the call to
-  be admitted count their reserved time (`worker.timeout_seconds`), which
+  be admitted count their reserved time (`worker.timeout_seconds`, or 300
+  seconds for the new miner), which
   is an upper bound, so the hour stays at or under the cap. A refused call goes
   back to pending with its attempt returned and retries when the hour has moved
   far enough, after at most 300 seconds. A store with a backlog that waits only
@@ -244,6 +280,7 @@ Limits to know:
   `worker.timeout_seconds` (a cap of 0 included), no call could ever be
   admitted. Learning then turns off with a warning in the store log. Lower
   `timeout_seconds` or raise the cap. For example, 0.05 with one slot allows 180 seconds an hour.
+  The new miner needs at least 300 seconds: 0.084 with one slot.
 - The gauge also counts requests that learning itself has queued. If
   `max_concurrency` is higher than the number of requests the server serves at
   once, learning waits for its own queue. Keep `max_concurrency` at or below the
@@ -277,16 +314,19 @@ The date is the local date of the window end. The store writes each report
 once, including on the next pass if the store was down at the window end.
 The files have mode 0600. The newest 60 report dates are kept.
 
-The report counts sessions read, lessons saved and updated, conflicts and
-rejections, finished jobs and failure reasons, model calls and elapsed model
+The report names the miner that ran and counts sessions read, lessons saved,
+strengthened, updated and dropped, conflicts and rejections, finished jobs and failure reasons, model calls and elapsed model
 time for reading and merging, merge slices done per folder, and waiting work.
+Dropped lessons are those that the checks of the new miner refused in jobs that
+finished; a rejection happens later, when the store saves the lesson. One line
+says when the old miner ran because the model server lacks a feature.
 Sessions read counts distinct extraction sessions with a budget row or a finished
 job in the window. It contains no source or note text. Counts use the retained ledger rows and
 the window's start and end. A late report uses the current job progress and
 scope controls, because the ledger does not keep a history of each job state.
 
 An alert appears when work was waiting in an enabled, unpaused scope and
-no lesson was saved or updated. A night with only merges is different, because a
+no lesson was saved, strengthened or updated. A night with only merges is different, because a
 merge saves no lesson: it gives an alert only when a merge failed or no merge
 got an answer from the model. Cancelled jobs do not count. The report gives the likely reason. The alert
 also appears in the store log and in `noblivion learning status`. SessionStart
@@ -453,7 +493,7 @@ release that adds a contract version does not fail a started job: a job with
 partial work keeps its own version, and a job with no work yet freezes again
 under the newest version (see Extraction contract versions below).
 
-Budget limits (also `max_busy_share`), the `load_probe`, `schedule` and `batch` blocks,
+Budget limits (also `max_busy_share`), the `load_probe`, `schedule` and `batch` blocks, `miner`,
 `enable_consolidation`,
 `max_attempts`, `lease_seconds`,
 `retry_delay`, `poll_seconds` and `timeout_seconds` are policy. A started job
