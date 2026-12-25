@@ -99,7 +99,8 @@ windows, with about 4,000 output tokens per call, about 79% of them thinking
   it with the closest notes. A lesson becomes a new note, adds its quotes to a
   note (strengthened), replaces the text of a note, or is recorded as a conflict.
   A fact or a fix never replaces a preference, workflow or decision, and no lesson
-  replaces a proven fix: both are conflicts. A note is not strengthened with a
+  replaces a proven fix: both are conflicts. Older text never replaces
+  the text of a note that has newer text: that lesson is rejected. A note is not strengthened with a
   quote from quoted text or a code block.
 - `"old"` is the miner of the earlier releases. Any other value turns learning
   off with a warning in the store log.

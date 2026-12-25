@@ -2069,6 +2069,11 @@ class LearningLedger:
             and lesson["category"] not in {"preference", "workflow", "decision"}
         ):
             result = leave("conflict", "the target is a rule that the user typed")
+        elif action == "update" and self._newest_quote(lesson["evidence"]) < self._newest_quote(
+            self._note(row)["evidence"]
+        ):
+            # The queue reads the newest text first, so older text can come later.
+            result = leave("reject", "the target has newer text")
         elif action == "update":
             lesson["logical_key"] = row["logical_key"]
             result = self._write_note(lesson, *scope, row, "update", **change)
@@ -2108,6 +2113,16 @@ class LearningLedger:
         validate_safe_text(canonical_json(decision))
         self._record_decision(job, decision, result)
         return result
+
+    def _newest_quote(self, evidence: list[dict[str, Any]]) -> float:
+        """The time of the newest source that these quotes come from."""
+        return max(
+            self.conn.execute(
+                "SELECT coalesce(julianday(observed_at),0) FROM learning_sources WHERE id=?",
+                (ref["source_id"],),
+            ).fetchone()[0]
+            for ref in evidence
+        )
 
     def _quoted(self, ref: dict[str, Any]) -> bool:
         """Whether the quote stands in quoted text, in code or in an injected source."""

@@ -304,6 +304,25 @@ def test_a_later_rule_of_the_user_still_updates_the_rule(ledger):
     assert ledger.inspect(note_id)["statement"] == "Use the red notebook."
 
 
+def test_older_text_never_replaces_a_note_from_newer_text(ledger):
+    """The queue reads the newest text first, so older text comes later."""
+    job = start(ledger, 2, ("tool", TOOL))
+    [saved] = save(ledger, job, [lesson("one", quote(ledger, "source-2-0"))])
+    job = start(ledger, 1, ("tool", "The build now makes the cache folder."))
+    old = lesson("two", quote(ledger, "source-1-0"), lesson="The build now makes it.")
+    again = lesson("three", quote(ledger, "source-1-0"), lesson="The build makes the folder.")
+    results = save(
+        ledger,
+        job,
+        [old, again],
+        {"two": to("update", saved["note_id"]), "three": to("strengthen", "two")},
+    )
+    assert [r["action"] for r in results] == ["reject", "reject"]
+    assert results[0]["reason"] == "the target has newer text"
+    note = ledger.inspect(saved["note_id"])
+    assert (note["revision"], len(note["evidence"])) == (1, 1)
+
+
 def test_conflict_changes_no_note_and_the_report_counts_it(ledger):
     note_id = first_note(ledger)
     before = ledger.inspect(note_id)
