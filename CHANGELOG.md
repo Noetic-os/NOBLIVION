@@ -19,6 +19,7 @@ All notable changes to NOBLIVION. The format follows
 - `tools/eval_thresholds.py` also measures the subagent rules floor on 36 made-up task texts, which are longer than prompts. The floor stays 0.68: it shows 16 of the 29 expected notes and 6 wrong ones there. This curve is a report without a gate; the gate on the prompts does not change (NOBLIVION-79).
 - A config file that is missing, empty or does not name a `recall.env` variable now gives the same prompt recall as the shipped file: the ranked index with rule rows, apply lines, re-rank, dedupe and label rows, 9000 characters and 2000 query characters. A switch that you removed from `recall.env` is on again; set it to `"0"` to turn it off (NOBLIVION-61).
 - The offline miner is cheaper: the read step lists at most 12 short points and 8 lessons, and the written check runs only when a quote gate scores below 0.9 (NOBLIVION-295).
+- The store can save the lessons of the new miner: a note then shows when the lesson applies and why, and each change records its miner and job. The new category `fix` never becomes `proven_fix`. Schema version 9 adds five empty columns to `learning_revisions`; the store makes a backup first. The nightly run does not use this yet (NOBLIVION-296).
 
 ## 0.1.57 - 2026-12-23
 

@@ -176,7 +176,9 @@ class ConsolidationLedger:
             )
             source["metadata"] = json.loads(source["metadata"])
             if is_quoted_or_injected(source["content"], exact["start"], exact["end"]):
-                raise LearningError("quoted or injected claim support")
+                # A lesson of the new miner may quote such text (NOBLIVION-296). Drop the
+                # one claim that uses the quote, not the merge job.
+                raise ProposalRejected("quoted or injected claim support")
             item = {**exact, "note_id": note["note_id"], "revision": note["revision"]}
             item["support_id"] = support_id(item)
             if ref.get("support_id", item["support_id"]) != item["support_id"]:
@@ -239,7 +241,7 @@ class ConsolidationLedger:
             raise LearningError("invalid claim kind, category or scope")
         if kind not in {"explicit_statement", "observation", "inference"}:
             raise LearningError("invalid claim kind")
-        if category not in {"fact", "preference", "workflow", "decision", "proven_fix"}:
+        if category not in {"fact", "fix", "preference", "workflow", "decision", "proven_fix"}:
             raise LearningError("invalid claim category")
         if scope not in {"project", "general"}:
             raise LearningError("invalid claim scope")

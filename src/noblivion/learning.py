@@ -28,9 +28,16 @@ from .learning_values import LearningError as LearningError
 from .learning_values import SemanticSnapshotChanged as SemanticSnapshotChanged
 from .learning_values import canonical_json, text_hash, validate_safe_text, validate_text
 
-CATEGORIES = frozenset({"preference", "workflow", "fact", "decision", "proven_fix"})
+CATEGORIES = frozenset({"preference", "workflow", "fact", "fix", "decision", "proven_fix"})
 # Summary order by category: what the user asked for comes before what a tool showed.
-_SUMMARY_RANK = {"preference": 0, "workflow": 1, "decision": 2, "proven_fix": 3, "fact": 4}
+_SUMMARY_RANK = {
+    "preference": 0,
+    "workflow": 1,
+    "decision": 2,
+    "proven_fix": 3,
+    "fix": 4,
+    "fact": 5,
+}
 MAX_RECORDS = 256
 # The worker error of a job whose sources are gone or changed (NOBLIVION-240).
 SOURCES_CHANGED = "job sources missing or changed"
@@ -57,6 +64,12 @@ OUTPUT_METRICS = (
 )
 MAX_CONTENT = 65536
 MAX_STATEMENT = 12000
+# NOBLIVION-296: the parts of a lesson that a note of the new miner has and an older note
+# does not.
+LESSON_PARTS = ("when", "why", "questions")
+# The default ConsolidationSettings.max_supports. The merge and the context leave out a
+# note with more quotes, so a strengthened note stops here.
+MAX_NOTE_QUOTES = 32
 
 
 def snapshot_digest(snapshot):
@@ -1445,6 +1458,13 @@ class LearningLedger:
                 (row["note_id"], row["revision"]),
             ).fetchall()
         ]
+        parts = self.conn.execute(
+            "SELECT applies_when,why,questions FROM learning_revisions "
+            "WHERE note_id=? AND revision=? AND questions IS NOT NULL",
+            (row["note_id"], row["revision"]),
+        ).fetchone()
+        if parts:
+            note.update(zip(LESSON_PARTS, (*parts[:2], json.loads(parts[2])), strict=True))
         return note
 
     def _conflict_rows(
@@ -1504,7 +1524,14 @@ class LearningLedger:
         if target is not None:
             if target["status"] != "active":
                 cleared_reason = "target " + target["status"]
-            elif recorded_revision is not None and target["revision"] != recorded_revision:
+            elif (
+                recorded_revision is not None
+                and target["revision"] != recorded_revision
+                and (
+                    str(target_id).startswith("legacy:")
+                    or self._text_changed(target_id, recorded_revision)
+                )
+            ):
                 cleared_reason = "target revision changed"
 
         # Decisions can also record reconciliation refusals. Verify evidence at read
@@ -1825,18 +1852,231 @@ class LearningLedger:
                 for item in decisions
             ]
             results = [self._reconcile(item, job) for item in validated]
-            self.conn.execute(
-                "UPDATE learning_jobs SET status='done',lease_token=NULL,lease_owner=NULL,"
-                "lease_until=NULL,last_error='',updated_at=? WHERE id=?",
-                (time.time(), job_id),
-            )
-            # NOBLIVION-267: a batch item raises its session watermark and cancels
-            # the covered per-capture jobs in this same transaction.
-            learning_batch.commit(self.conn, job_id, time.time())
-            self._expire_reservations()
-            if enqueue_consolidation:
-                self._enqueue_derivation(job["project"], job["root"], job["session_id"])
+            self._mark_done(job, enqueue_consolidation)
             return results
+
+    def _mark_done(self, job: sqlite3.Row, enqueue_consolidation: bool) -> None:
+        """The last step of the transaction that saves the results of a job."""
+        self.conn.execute(
+            "UPDATE learning_jobs SET status='done',lease_token=NULL,lease_owner=NULL,"
+            "lease_until=NULL,last_error='',updated_at=? WHERE id=?",
+            (time.time(), job["id"]),
+        )
+        # NOBLIVION-267: a batch item raises its session watermark and cancels
+        # the covered per-capture jobs in this same transaction.
+        learning_batch.commit(self.conn, job["id"], time.time())
+        self._expire_reservations()
+        if enqueue_consolidation:
+            self._enqueue_derivation(job["project"], job["root"], job["session_id"])
+
+    def save_lessons(
+        self,
+        job_id: str,
+        lease_token: str,
+        lessons: list[dict[str, Any]],
+        comparisons: dict[str, dict[str, Any]],
+        notes: Iterable[dict[str, Any]],
+        *,
+        enqueue_consolidation: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Save the lessons of one finished job of the new miner (NOBLIVION-296).
+
+        ``lessons`` and ``comparisons`` are ``kept`` and ``compare`` of ``Miner.run``.
+        ``notes`` are the notes that the run compared with; their revisions fence each
+        change. One transaction checks the lease, applies the lessons in order and marks
+        the job done, or changes nothing. A lesson whose target changed is left out
+        (action ``reject``) with a recorded reason. The result has one item per lesson.
+        """
+        if not isinstance(lessons, list) or len(lessons) > 512:
+            raise LearningError("invalid lesson count")
+        with db.write_tx(self.conn):
+            job = self.validate_lease(job_id, lease_token)
+            # A target is a compared note or an earlier lesson of this job. Each one stands
+            # for a note and the revision that has the compared text.
+            targets = {note["note_id"]: (note["note_id"], note["revision"]) for note in notes}
+            results = []
+            for lesson in lessons:
+                checked = self._validate_lesson(lesson, job)
+                comparison = comparisons.get(lesson["id"])
+                if not isinstance(comparison, dict):
+                    raise LearningError("lesson has no comparison")
+                result = self._save_lesson(checked, comparison, targets, job)
+                if "revision" in result:
+                    targets[lesson["id"]] = (result["note_id"], result["revision"])
+                results.append({"lesson_id": lesson["id"], **result})
+            self._mark_done(job, enqueue_consolidation)
+            return results
+
+    def _validate_lesson(self, lesson: Any, job: sqlite3.Row) -> dict[str, Any]:
+        """Check one lesson against the stored sources and return its note fields."""
+        from .learning_miner import CATEGORIES as LESSON_CATEGORIES
+        from .learning_miner import human_spans, unsafe
+
+        if not isinstance(lesson, dict) or unsafe(lesson):
+            raise LearningError("unsafe or invalid lesson")
+        category, scope = lesson.get("category"), lesson.get("scope")
+        if category not in LESSON_CATEGORIES or scope not in ("project", "general"):
+            raise LearningError("invalid lesson category or scope")
+        for field, maximum, empty in (
+            ("id", 256, False),
+            ("title", 300, False),
+            ("lesson", MAX_STATEMENT, False),
+            ("observed_at", 64, False),
+            ("when", MAX_STATEMENT, True),
+            ("why", MAX_STATEMENT, True),
+        ):
+            validate_text(lesson.get(field), field, maximum, empty=empty)
+        questions, quotes = lesson.get("questions"), lesson.get("quotes")
+        if not isinstance(questions, list) or not isinstance(quotes, list):
+            raise LearningError("invalid lesson questions or quotes")
+        for question in questions:
+            validate_text(question, "question")
+        evidence = self.validate_evidence(
+            [
+                {**quote, "source_hash": quote.get("sha256")} if isinstance(quote, dict) else quote
+                for quote in quotes
+            ],
+            job["project"],
+            job["root"],
+            job_id=job["id"],
+        )
+
+        def typed(ref):
+            if ref["role"] != "user":
+                return False
+            content, metadata = self.conn.execute(
+                "SELECT content,metadata FROM learning_sources WHERE id=?", (ref["source_id"],)
+            ).fetchone()
+            return any(
+                start <= ref["start"] and ref["end"] <= end
+                for start, end in human_spans(content, json.loads(metadata))
+            )
+
+        if category in {"preference", "workflow", "decision"} and not any(map(typed, evidence)):
+            raise LearningError("user guidance requires a quote that the user typed")
+        return {
+            "category": category,
+            "scope": scope if category in {"preference", "workflow"} else "project",
+            "title": lesson["title"],
+            "statement": lesson["lesson"],
+            "when": lesson["when"],
+            "why": lesson["why"],
+            "questions": questions,
+            "observed_at": lesson["observed_at"],
+            "effective_at": None,
+            "evidence": evidence,
+        }
+
+    def _save_lesson(
+        self,
+        lesson: dict[str, Any],
+        comparison: dict[str, Any],
+        targets: dict[str, tuple[str, int]],
+        job: sqlite3.Row,
+    ) -> dict[str, Any]:
+        """Apply one validated lesson and record the decision."""
+        action = comparison.get("action")
+        if action not in {"add", "strengthen", "update", "conflict", "undecided"}:
+            raise LearningError("invalid lesson action")
+        note_id = revision = row = None
+        if action == "add":
+            # As in the older path: one active note per text.
+            row = self._active_statement(job["project"], job["root"], lesson["statement"])
+        else:
+            note_id, revision = targets.get(comparison.get("note"), (None, None))
+            row = self.conn.execute(
+                "SELECT * FROM learning_notes WHERE note_id=? AND project=?",
+                (note_id, job["project"]),
+            ).fetchone()
+        change = {"miner": "new", "job_id": job["id"]}
+        scope = (job["project"], job["root"])
+
+        def leave(result_action, reason):
+            result = {"action": result_action, "note_id": note_id, "reason": reason}
+            # The target of an unchanged lesson can still be the target of a later lesson.
+            return {**result, "revision": revision} if result_action == "unchanged" else result
+
+        if action == "undecided":
+            result = leave("reject", "the comparison gave no usable answer")
+        elif action == "add" and row is None:
+            lesson["logical_key"] = "lesson:" + _id()
+            result = self._write_note(lesson, *scope, None, "add", **change)
+        elif row is None:
+            result = leave("reject", "the target was not saved or is gone")
+        elif action != "add" and (
+            row["status"] != "active" or self._text_changed(note_id, revision)
+        ):
+            result = leave("reject", "the target changed after the comparison")
+        elif action == "conflict":
+            result = leave("conflict", comparison.get("reason") or "explicit resolution required")
+        elif action == "update" and (row["root"], row["scope"]) != (job["root"], lesson["scope"]):
+            result = leave("conflict", "the target has another folder or scope")
+        elif action == "update":
+            lesson["logical_key"] = row["logical_key"]
+            result = self._write_note(lesson, *scope, row, "update", **change)
+        else:
+            note_id, revision = row["note_id"], row["revision"]
+            previous = self._note(row)
+            known = {(ref["source_id"], ref["start"], ref["end"]) for ref in previous["evidence"]}
+            new = [
+                ref
+                for ref in lesson["evidence"]
+                if (ref["source_id"], ref["start"], ref["end"]) not in known
+            ][: max(0, MAX_NOTE_QUOTES - len(known))]
+            if row["root"] != job["root"]:
+                result = leave("unchanged", "the target belongs to another folder")
+            elif not new:
+                result = leave("unchanged", "the note has these quotes or the most quotes")
+            else:
+                stronger = {
+                    **previous,
+                    "evidence": [*previous["evidence"], *new],
+                    "observed_at": max(previous["observed_at"], lesson["observed_at"]),
+                }
+                proof = self._revision_details(note_id, revision).get("proof")
+                if proof:
+                    stronger["proof"] = proof
+                result = self._write_note(stronger, *scope, row, "strengthen", **change)
+        decision = {
+            **lesson,
+            "action": action,
+            "note_id": note_id,
+            "expected_revision": revision,
+            "reason": comparison.get("reason", ""),
+            "miner": "new",
+        }
+        validate_safe_text(canonical_json(decision))
+        self._record_decision(job, decision, result)
+        return result
+
+    def _text_changed(self, note_id: str, revision: int) -> bool:
+        """Whether a later revision did more than add quotes to the note."""
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM learning_revisions WHERE note_id=? AND revision>? "
+                "AND action<>'strengthen' LIMIT 1",
+                (note_id, revision),
+            ).fetchone()
+            is not None
+        )
+
+    def _revision_details(self, note_id: str, revision: int) -> dict[str, Any]:
+        snapshot = self.conn.execute(
+            "SELECT snapshot FROM learning_revisions WHERE note_id=? AND revision=?",
+            (note_id, revision),
+        ).fetchone()
+        return json.loads(snapshot[0]).get("details", {}) if snapshot else {}
+
+    def _active_statement(self, project: str, root: str, statement: str) -> sqlite3.Row | None:
+        """The active note of this folder with the same text."""
+        normalized = " ".join(statement.casefold().split())
+        for candidate in self.conn.execute(
+            "SELECT * FROM learning_notes WHERE project=? AND root=? AND status='active'",
+            (project, root),
+        ):
+            if " ".join(candidate["statement"].casefold().split()) == normalized:
+                return candidate
+        return None
 
     def _reconcile(self, decision: dict[str, Any], job: sqlite3.Row) -> dict[str, Any]:
         action = decision["action"]
@@ -1870,14 +2110,7 @@ class LearningLedger:
                     (job["project"], job["root"], decision["logical_key"]),
                 ).fetchone()
             if row is None and not note_id and action == "add":
-                normalized = " ".join(decision["statement"].casefold().split())
-                for candidate in self.conn.execute(
-                    "SELECT * FROM learning_notes WHERE project=? AND root=? AND status='active'",
-                    (job["project"], job["root"]),
-                ):
-                    if " ".join(candidate["statement"].casefold().split()) == normalized:
-                        row = candidate
-                        break
+                row = self._active_statement(job["project"], job["root"], decision["statement"])
             if result["action"] != "conflict":
                 if (
                     row
@@ -1910,6 +2143,12 @@ class LearningLedger:
                         result["superseded_note_id"] = row["note_id"]
                 else:
                     result.update(action="conflict", reason="explicit current target required")
+        self._record_decision(job, decision, result)
+        return result
+
+    def _record_decision(
+        self, job: sqlite3.Row, decision: dict[str, Any], result: dict[str, Any]
+    ) -> None:
         self.conn.execute(
             "INSERT INTO learning_decisions(job_id,note_id,action,detail,created_at) "
             "VALUES (?,?,?,?,?)",
@@ -1921,7 +2160,6 @@ class LearningLedger:
                 time.time(),
             ),
         )
-        return result
 
     def _known_note(self, note_id: str | None) -> bool:
         return bool(
@@ -1938,6 +2176,9 @@ class LearningLedger:
         root: str,
         old: sqlite3.Row | None,
         action: str,
+        *,
+        miner: str | None = None,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         note = {
@@ -2018,6 +2259,7 @@ class LearningLedger:
                 "SELECT * FROM learning_notes WHERE note_id=?", (note["note_id"],)
             ).fetchone()
         )
+        note.update({key: decision[key] for key in LESSON_PARTS if key in decision})
         note["file_hash"] = text_hash(self.render_note(note))
         self.conn.execute(
             "UPDATE learning_notes SET file_hash=? WHERE note_id=?",
@@ -2028,8 +2270,20 @@ class LearningLedger:
             key: decision[key] for key in ("correction", "proof") if key in decision
         }
         self.conn.execute(
-            "INSERT INTO learning_revisions VALUES (?,?,?,?,?)",
-            (note["note_id"], note["revision"], action, canonical_json(snapshot), now),
+            "INSERT INTO learning_revisions(note_id,revision,action,snapshot,created_at,"
+            "applies_when,why,questions,miner,job_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                note["note_id"],
+                note["revision"],
+                action,
+                canonical_json(snapshot),
+                now,
+                note.get("when"),
+                note.get("why"),
+                canonical_json(note["questions"]) if "questions" in note else None,
+                miner,
+                job_id,
+            ),
         )
         self._queue(note["note_id"], note["revision"], "write")
         self._invalidate(note)
@@ -2068,7 +2322,8 @@ class LearningLedger:
             (status, revision, time.time(), row["note_id"]),
         )
         self.conn.execute(
-            "INSERT INTO learning_revisions VALUES (?,?,?,?,?)",
+            "INSERT INTO learning_revisions(note_id,revision,action,snapshot,created_at) "
+            "VALUES (?,?,?,?,?)",
             (row["note_id"], revision, status, canonical_json({"status": status}), time.time()),
         )
         self._queue(row["note_id"], revision, "remove")
@@ -2108,12 +2363,7 @@ class LearningLedger:
             # Load the actual immutable sources, including tool metadata needed
             # to establish a proven fix. Existing text is not human authority.
             all_refs = list(references) + previous["evidence"]
-            snapshot = self.conn.execute(
-                "SELECT snapshot FROM learning_revisions WHERE note_id=? AND revision=?",
-                (note_id, row["revision"]),
-            ).fetchone()
-            details = json.loads(snapshot[0]).get("details", {}) if snapshot else {}
-            proof = details.get("proof")
+            proof = self._revision_details(note_id, row["revision"]).get("proof")
             if proof:
                 all_refs.extend(ref for refs in proof.values() for ref in refs)
             sources = []
@@ -2154,6 +2404,7 @@ class LearningLedger:
                 validated = validate_stored_candidate(candidate, sources, [previous])
             except ValidationError as exc:
                 raise LearningError("edited memory failed shared validation: " + str(exc)) from exc
+            validated.update({key: previous[key] for key in LESSON_PARTS if key in previous})
             return self._write_note(validated, row["project"], row["root"], row, "edit")
 
     def exclude(self, note_id: str, *, expected_revision: int | None = None) -> dict[str, Any]:
@@ -2381,6 +2632,7 @@ class LearningLedger:
             "workflow": "feedback",
             "decision": "project",
             "fact": "project",
+            "fix": "reference",
             "proven_fix": "reference",
         }[note["category"]]
         lines = [
@@ -2400,8 +2652,15 @@ class LearningLedger:
             "",
             note["statement"],
             "",
-            "Observed: " + note["observed_at"],
         ]
+        parts = [
+            label + ": " + " ".join(note[key].split())
+            for label, key in (("When", "when"), ("Why", "why"))
+            if note.get(key)
+        ]
+        if parts:
+            lines += [*parts, ""]
+        lines.append("Observed: " + note["observed_at"])
         if note.get("effective_at"):
             lines.append("Effective: " + note["effective_at"])
         lines += ["", "Evidence:"]
