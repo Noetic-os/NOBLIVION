@@ -221,8 +221,11 @@ def normalized(row: dict, client: str) -> list[dict]:
                 "call_id": str(payload.get("call_id") or ""),
             }
         ]
-    if client == "claude" and row.get("isMeta") is True:
-        # Skill bodies and tool guides that Claude Code injects are not user text.
+    if client == "claude" and (
+        row.get("isMeta") is True
+        or row.get("isCompactSummary") is True
+        or row.get("type") == "api-request-blob"
+    ):
         return []
     message = payload.get("message", payload)
     if not isinstance(message, dict):
@@ -237,6 +240,7 @@ def normalized(row: dict, client: str) -> list[dict]:
     if not isinstance(content, list):
         return []
     injected = _codex_context_items(payload, len(content)) if client == "codex" else set()
+    sidechain = client == "claude" and row.get("isSidechain") is True
     out = []
     for index, block in enumerate(content):
         if role == "user" and index in injected:
@@ -245,6 +249,8 @@ def normalized(row: dict, client: str) -> list[dict]:
             continue
         item = {**common, "role": role, "phase": str(payload.get("phase") or "")}
         if block.get("type") in ("text", "input_text", "output_text"):
+            if role == "user" and sidechain:
+                continue
             item.update(content=str(block.get("text") or ""), kind="message")
         elif block.get("type") == "tool_use":
             item.update(

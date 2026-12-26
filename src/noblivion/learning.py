@@ -30,9 +30,15 @@ from .learning_extract import (
     is_noise_note,
     is_quoted_or_injected,
 )
+from .learning_values import (
+    GUIDANCE_CATEGORIES,
+    canonical_json,
+    text_hash,
+    validate_safe_text,
+    validate_text,
+)
 from .learning_values import LearningError as LearningError
 from .learning_values import SemanticSnapshotChanged as SemanticSnapshotChanged
-from .learning_values import canonical_json, text_hash, validate_safe_text, validate_text
 
 CATEGORIES = frozenset({"preference", "workflow", "fact", "fix", "decision", "proven_fix"})
 # Summary order by category: what the user asked for comes before what a tool showed.
@@ -1798,6 +1804,19 @@ class LearningLedger:
             )
         return validated
 
+    def _has_typed_statement(self, statement: str, references: list[dict]) -> bool:
+        from .learning_miner import proves_typed_statement
+
+        for ref in references:
+            if ref["role"] == "user" and statement in ref["quote"]:
+                source = self.conn.execute(
+                    "SELECT role,content,metadata FROM learning_sources WHERE id=?",
+                    (ref["source_id"],),
+                ).fetchone()
+                if proves_typed_statement(source, ref, statement):
+                    return True
+        return False
+
     def _validate_decision(
         self,
         decision: dict[str, Any],
@@ -1858,11 +1877,21 @@ class LearningLedger:
             result.get("evidence"), job["project"], job["root"], job_id=job["id"]
         )
         statement = result["statement"]
-        if not any(statement in ref["quote"] for ref in result["evidence"]):
-            raise LearningError("statement must be extractive and directly evidenced")
         category = result["category"]
-        if category in {"preference", "workflow", "decision"} and not any(
-            ref["role"] == "user" and statement in ref["quote"] for ref in result["evidence"]
+        if category in GUIDANCE_CATEGORIES and action != "unchanged":
+            if not self._has_typed_statement(statement, result["evidence"]):
+                return {
+                    "action": "reject",
+                    "reason": "user guidance requires a statement the user typed",
+                }
+        elif not any(statement in ref["quote"] for ref in result["evidence"]):
+            raise LearningError("statement must be extractive and directly evidenced")
+        if (
+            category in GUIDANCE_CATEGORIES
+            and action == "unchanged"
+            and not any(
+                ref["role"] == "user" and statement in ref["quote"] for ref in result["evidence"]
+            )
         ):
             raise LearningError("user memory requires direct user evidence")
         if category == "fact" and not any(
@@ -2421,9 +2450,13 @@ class LearningLedger:
             (db.utc_now(), rev, db.utc_now(), note["project"], note["root"], note["path"]),
         )
 
-    def _set_status(self, row: sqlite3.Row, status: str, *, undo: bool = False) -> None:
+    def _set_status(
+        self, row: sqlite3.Row, status: str, *, undo: bool = False, reason: str | None = None
+    ) -> None:
         """``undo`` marks the undo of an added note: it restores revision 0, no note."""
         snapshot = {"status": status, **({"details": {"restored": 0}} if undo else {})}
+        if reason is not None:
+            snapshot.setdefault("details", {})["reason"] = reason
         revision = row["revision"] + 1
         self.conn.execute(
             "UPDATE learning_notes SET status=?,revision=?,updated_at=? WHERE note_id=?",
@@ -2453,8 +2486,14 @@ class LearningLedger:
         evidence: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Validate explicit edits with the automatic evidence/authority contract."""
-        from .learning_extract import ValidationError, source_date, validate_stored_candidate
+        from .learning_extract import (
+            ValidationError,
+            contains_authority,
+            source_date,
+            validate_stored_candidate,
+        )
 
+        error_prefix = "edited memory failed shared validation: "
         with db.write_tx(self.conn):
             row = self.conn.execute(
                 "SELECT * FROM learning_notes WHERE note_id=?", (note_id,)
@@ -2467,13 +2506,40 @@ class LearningLedger:
             ):
                 raise RevisionConflict("expected active note revision does not match")
             previous = self._note(row)
-            current_statement = previous["statement"] if statement is None else statement
-            references = (
-                evidence
-                if evidence is not None
-                else [ref for ref in previous["evidence"] if current_statement in ref["quote"]]
+            current_statement = (
+                previous["statement"]
+                if statement is None
+                else validate_text(statement, "statement", MAX_STATEMENT)
             )
+            current_title = previous["title"] if title is None else title
+            guidance = row["category"] in GUIDANCE_CATEGORIES
+            same_statement = current_statement == row["statement"]
+            references = evidence
+            if references is None:
+                references = [
+                    ref
+                    for ref in previous["evidence"]
+                    if (guidance and same_statement) or current_statement in ref["quote"]
+                ]
             references = self.validate_evidence(references, row["project"], row["root"])
+            if guidance:
+                if same_statement and {
+                    (ref["source_id"], ref["start"], ref["end"]) for ref in references
+                } == {(ref["source_id"], ref["start"], ref["end"]) for ref in previous["evidence"]}:
+                    validate_safe_text(validate_text(current_title, "title", 160))
+                    if contains_authority(current_title):
+                        raise LearningError(error_prefix + "memory cannot grant authority")
+                    return self._write_note(
+                        {**previous, "title": current_title},
+                        row["project"],
+                        row["root"],
+                        row,
+                        "edit",
+                    )
+                if not self._has_typed_statement(current_statement, references):
+                    raise LearningError(
+                        error_prefix + "user guidance requires a statement the user typed"
+                    )
             # Load the actual immutable sources, including tool metadata needed
             # to establish a proven fix. Existing text is not human authority.
             all_refs = list(references) + previous["evidence"]
@@ -2501,7 +2567,7 @@ class LearningLedger:
                 action="update",
                 note_id=note_id,
                 expected_revision=expected_revision,
-                title=previous["title"] if title is None else title,
+                title=current_title,
                 statement=current_statement,
                 evidence=references,
                 observed_at=max(source_date(source_map[ref["source_id"]]) for ref in references),
@@ -2517,7 +2583,7 @@ class LearningLedger:
             try:
                 validated = validate_stored_candidate(candidate, sources, [previous])
             except ValidationError as exc:
-                raise LearningError("edited memory failed shared validation: " + str(exc)) from exc
+                raise LearningError(error_prefix + str(exc)) from exc
             validated.update({key: previous[key] for key in LESSON_PARTS if key in previous})
             return self._write_note(validated, row["project"], row["root"], row, "edit")
 

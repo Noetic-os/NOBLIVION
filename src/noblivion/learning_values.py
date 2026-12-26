@@ -7,6 +7,8 @@ import hashlib
 import json
 from typing import Any
 
+GUIDANCE_CATEGORIES = frozenset({"preference", "workflow", "decision"})
+
 
 class LearningError(ValueError):
     """Invalid input or a refused learning operation."""

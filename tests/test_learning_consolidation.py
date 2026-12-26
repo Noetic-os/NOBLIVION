@@ -23,7 +23,7 @@ from noblivion.learning_consolidation import (
     validate_draft,
 )
 from noblivion.learning_synthesis import run_derivation
-from noblivion.learning_values import ProposalRejected
+from noblivion.learning_values import AnswerRefused, ProposalRejected
 from noblivion.learning_worker import (
     LearningWorker,
     ProviderError,
@@ -1055,6 +1055,21 @@ def test_a_rejected_proposal_is_dropped_and_recorded_not_fatal(ledgers):
         }
     ]
     assert "otter likes" not in json.dumps(stage["rejected"])
+
+
+def test_guidance_without_typed_proof_drops_only_that_claim(ledgers):
+    ledger, _, _, _, _ = seeded(ledgers)
+    text = "The cobalt otter service uses a private socket."
+    learn(ledger, 3, text, content=f"{text} {'x' * 2000}")
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = RejectingProvider(
+        bad={"kind": "explicit_statement", "category": "decision", "statement": text}
+    )
+    result = derivation_worker(ledger, provider).run_once()
+    stage = derivation_progress(ledger, ident)
+    assert len(stage["rejected"]) == 1 and "typed" in stage["rejected"][0]["reason"]
+    assert result["status"] == "done" and provider.calls == 2
+    assert len(stage["staged"]) == 1
 
 
 def test_a_derivation_whose_every_proposal_is_rejected_ends_clean(ledgers):
@@ -2377,6 +2392,64 @@ def test_an_equivalence_the_store_always_refuses_does_not_end_a_merge(ledgers):
     [record] = stage["overflow"]
     assert record["reason"] == "equivalent claims have different applicability"
     assert store.inspect(record["claim_id"])["status"] == "active"
+
+
+def legacy_guidance_claim(ledgers, monkeypatch, *, active=False):
+    ledger, store = ledgers
+    text = "Use a private socket for the cobalt otter service."
+    # Save the note and claim as they were before the typed proof check.
+    with monkeypatch.context() as old:
+        old.setattr(ledger, "_has_typed_statement", lambda *_: True, raising=False)
+        note = learn(ledger, 1, text, category="decision", content=f"{text} {'x' * 2000}")
+        claim = store.stage(
+            proposal(store, [note], statement=text, kind="explicit_statement", category="decision"),
+            "test",
+            "demo",
+        )
+        if active:
+            claim = store.admit(claim["claim_id"], verdict(claim))
+    return claim
+
+
+def test_equivalence_with_a_legacy_guidance_claim_without_typed_proof(ledgers, monkeypatch):
+    ledger, store = ledgers
+    old_claim = legacy_guidance_claim(ledgers, monkeypatch, active=True)
+    text = "The cobalt otter service will use a private socket."
+    note = learn(ledger, 2, text, category="decision")
+    claim = {
+        "statement": text,
+        "kind": "explicit_statement",
+        "category": "decision",
+        "scope": "project",
+        "support_ids": [s["support_id"] for s in store.note_supports(note)],
+    }
+
+    class GuidanceProvider(EquivalenceProvider):
+        def complete(self, messages, **kwargs):
+            if "notes" not in json.loads(messages[-1]["content"]):
+                return super().complete(messages, **kwargs)
+            self.calls += 1
+            return ProviderResponse(json.dumps({"claims": [claim]}), 100)
+
+    ident = ledger.enqueue_derivation("test", "demo", "B")
+    provider = GuidanceProvider()
+    assert run_to_end(ledger, slice_worker(ledger, provider), ident) == "done"
+    stage = derivation_progress(ledger, ident)
+    [candidate_id] = stage["staged"]
+    assert stage.get("overflow", []) == [
+        {"claim_id": candidate_id, "reason": "user guidance requires a statement the user typed"}
+    ]
+    assert provider.calls == 4
+    assert store.inspect(old_claim["claim_id"]) == old_claim
+    assert store.inspect(candidate_id)["status"] == "active"
+
+
+def test_admit_refuses_a_legacy_staged_claim_without_typed_proof(ledgers, monkeypatch):
+    _, store = ledgers
+    claim = legacy_guidance_claim(ledgers, monkeypatch)
+    with pytest.raises(AnswerRefused, match="user guidance requires a statement the user typed"):
+        store.admit(claim["claim_id"], verdict(claim))
+    assert store.inspect(claim["claim_id"]) == claim
 
 
 def test_a_refused_answer_is_asked_again_only_once_across_runs(ledgers):

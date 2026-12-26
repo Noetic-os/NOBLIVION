@@ -377,6 +377,19 @@ because no command brings an undone lesson back.
 - The new miner does not read the text of that night again. Conflicts and changes
   of the old miner stay as they are.
 
+### Exclude old notes
+
+`noblivion learning exclude-notes --file notes.json` counts the notes in a list
+that a person reviewed. Add `--apply` to take them out of use. The file is a JSON
+list; each entry has a `note_id`, a `revision` and a `reason`.
+
+- Each excluded note gets a new revision with its reason. Claims that rest on the
+  note are withdrawn. The sources and all other notes stay as they are.
+- An entry with an old revision or an unknown note refuses the whole list, and
+  nothing changes. Only `--apply` makes this check.
+- `noblivion learning undo-exclude-notes --file notes.json --apply` restores the
+  notes with the same file. The next merge derives their claims again.
+
 ### Batch learning per session
 
 By default the worker runs one extraction job per capture. A new job also takes
