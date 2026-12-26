@@ -404,6 +404,17 @@ def human_spans(text: str, metadata: dict) -> list[tuple[int, int]]:
     return result
 
 
+def proves_typed_statement(source, reference, statement: str) -> bool:
+    """Find a whole occurrence inside both the reference and a human span."""
+    if source["role"] != "user":
+        return False
+    content = source["content"]
+    return any(
+        content.find(statement, max(start, reference["start"]), min(end, reference["end"])) >= 0
+        for start, end in human_spans(content, json.loads(source["metadata"]))
+    )
+
+
 def unsafe(value) -> bool:
     try:
         encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)

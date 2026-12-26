@@ -395,7 +395,7 @@ def test_supersede_retains_history_and_removes_old_note_from_current(ledger):
     "change",
     [
         {"evidence": []},
-        {"statement": "An unsupported inference."},
+        {"category": "fact", "scope": "project", "statement": "An unsupported inference."},
         {"category": "untyped"},
         {"category": "fact", "scope": "general"},
         {"category": "proven_fix", "scope": "project"},
@@ -411,11 +411,57 @@ def test_invalid_candidate_cannot_complete_job_or_write_note(ledger, change):
 
 
 def test_assistant_claim_is_not_user_authority(ledger):
-    payload = batch(role="assistant")
+    result = learn(ledger, batch(role="assistant"))
+    assert result["action"] == "reject"
+    assert ledger.status()["notes"] == {} and ledger.status()["jobs"] == {"done": 1}
+
+
+@pytest.mark.parametrize("category", ["preference", "workflow", "decision"])
+def test_guidance_proof_needs_an_occurrence_inside_both_the_quote_and_a_human_span(
+    ledger, category
+):
+    statement = "Use short progress updates."
+    pasted = f"<hook-output>{statement}</hook-output>"
+    payload = batch(text=f"{pasted}\n{statement}")
+    ref = evidence(payload)
     ledger.capture_batch(payload)
     job = ledger.claim("worker")
-    with pytest.raises(LearningError, match="direct user"):
-        ledger.finish(job["id"], job["lease_token"], [decision(payload)])
+    bad = decision(
+        payload,
+        statement=statement,
+        evidence=[{**ref, "end": len(pasted), "quote": pasted}],
+        category=category,
+        scope="project",
+    )
+    good = {**bad, "evidence": [ref]}
+    missing = {**bad, "statement": "Use detailed progress updates."}
+    results = ledger.finish(
+        job["id"], job["lease_token"], [bad, missing, good, {**bad, "action": "unchanged"}]
+    )
+    assert [result["action"] for result in results] == ["reject", "reject", "add", "unchanged"]
+    assert ledger.status()["jobs"] == {"done": 1}
+
+
+@pytest.mark.parametrize("change_statement", [False, True])
+def test_guidance_edit_needs_typed_proof_for_changed_text_or_evidence(ledger, change_statement):
+    first = learn(ledger, scope="project")
+    note_id = first["note_id"]
+    statement = (
+        "Use detailed progress updates." if change_statement else batch()["records"][0]["content"]
+    )
+    notice = "Hook output:\n"
+    payload = batch(2, notice + statement)
+    ledger.capture_batch(payload)
+    ref = {**evidence(payload), "start": len(notice), "quote": statement}
+    options = {"statement": statement} if change_statement else {}
+    with pytest.raises(LearningError, match="typed"):
+        ledger.edit(note_id, 1, evidence=[ref], **options)
+    assert ledger.inspect(note_id)["revision"] == 1
+    ledger.conn.execute(
+        "UPDATE learning_sources SET metadata=? WHERE id='source-1'",
+        (json.dumps({"kind": "tool_call"}),),
+    )
+    assert ledger.edit(note_id, 1, title="Reviewed progress format")["revision"] == 2
 
 
 def test_tampered_and_cross_scope_evidence_rejected(ledger):

@@ -609,6 +609,44 @@ def test_codex_malformed_provenance_does_not_discard_text(kinds):
     assert capture.normalized(row, "codex")[0]["content"] == "A real user request."
 
 
+@pytest.mark.parametrize("flags", [{"type": "api-request-blob"}, {"isCompactSummary": True}])
+def test_generated_transcript_rows_are_skipped(flags):
+    row = {"type": "user", "message": {"role": "user", "content": "Generated text."}}
+    assert capture.normalized({**row, **flags}, "claude") == []
+
+
+def test_sidechain_keeps_assistant_text_and_tool_blocks():
+    brief = {
+        "type": "user",
+        "isSidechain": True,
+        "message": {
+            "content": [
+                {"type": "text", "text": "The agent brief."},
+                {"type": "tool_result", "tool_use_id": "call", "content": "The tool result."},
+            ]
+        },
+    }
+    reply = {
+        "type": "assistant",
+        "isSidechain": True,
+        "message": {
+            "content": [
+                {"type": "text", "text": "The agent reply."},
+                {"type": "tool_use", "id": "call", "name": "read", "input": {"path": "notes"}},
+            ]
+        },
+    }
+    assert [
+        (item["role"], item["kind"], item["content"])
+        for row in (brief, reply)
+        for item in capture.normalized(row, "claude")
+    ] == [
+        ("tool", "tool_result", "The tool result."),
+        ("assistant", "message", "The agent reply."),
+        ("assistant", "tool_call", '{"path": "notes"}'),
+    ]
+
+
 # A session may start in one folder and later run in a mapped one. Eligibility
 # is decided per mapped scope, on the first event in that scope.
 

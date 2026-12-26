@@ -8,6 +8,8 @@ import pytest
 
 from noblivion import db, learning_cli, learning_schedule
 from noblivion.learning import LearningLedger, text_hash
+from noblivion.learning_consolidation import ConsolidationLedger
+from test_learning_consolidation import proposal, verdict
 from test_learning_parallel import write_settings
 from test_learning_save_lessons import dump, lesson, quote, save, start, to
 
@@ -79,6 +81,87 @@ def state(ledger, note_id):
 
 def counts(report):
     return {key: report[key] for key in ("added", "updated", "strengthened", "already_undone")}
+
+
+@pytest.fixture
+def exclude_file(tmp_path, capsys):
+    def run(command, entries, *options, code=0):
+        manifest = tmp_path / "notes.json"
+        manifest.write_text(json.dumps(entries))
+        database = tmp_path / "noblivion.db"
+        assert (
+            learning_cli.main(
+                ["--database", str(database), command, "--file", str(manifest), *options]
+            )
+            == code
+        )
+        output = capsys.readouterr()
+        assert "The build needs" not in output.out + output.err
+        return output.err if code else json.loads(output.out)
+
+    return run
+
+
+def test_exclude_notes_and_undo_preserve_sources_and_other_notes(ledger, exclude_file):
+    first, sibling = night(ledger, 1, [("one", {}), ("two", {})], at=datetime(2026, 1, 15, 2))
+    second = add_note(ledger, 2, name="three")
+    notes = {note["note_id"]: note for note in ledger.current_notes("test", "sample-project")}
+    assert notes[first]["evidence"] == notes[sibling]["evidence"]
+    store = ConsolidationLedger(ledger)
+    claims = {}
+    for note in notes.values():
+        claim = store.stage(
+            proposal(store, [note], kind="observation", statement=note["statement"]),
+            "test",
+            "sample-project",
+        )
+        claims[note["note_id"]] = store.admit(claim["claim_id"], verdict(claim))["claim_id"]
+    entries = [
+        {"note_id": note, "revision": 1, "reason": "No typed proof"} for note in (first, second)
+    ]
+    before = dump(ledger)
+    assert exclude_file("exclude-notes", entries) == {"count": 2, "dry_run": True}
+    assert dump(ledger) == before
+    assert exclude_file("exclude-notes", entries, "--apply") == {"count": 2, "dry_run": False}
+    for note in (first, second):
+        assert state(ledger, note)["status"] == "excluded"
+        assert ledger._revision_details(note, 2)["reason"] == "No typed proof"
+        assert store.inspect(claims[note])["status"] == "withdrawn"
+    assert ledger.current_notes("test", "sample-project") == [notes[sibling]]
+    assert store.inspect(claims[sibling])["status"] == "active"
+    assert {row[0] for row in ledger.conn.execute("SELECT status FROM learning_sources")} == {
+        "eligible"
+    }
+
+    excluded = dump(ledger)
+    assert exclude_file("undo-exclude-notes", entries) == {"count": 2, "dry_run": True}
+    assert dump(ledger) == excluded
+    assert exclude_file("undo-exclude-notes", entries, "--apply") == {"count": 2, "dry_run": False}
+    restored = {note["note_id"]: note for note in ledger.current_notes("test", "sample-project")}
+    assert restored[sibling] == notes[sibling]
+    for note in (first, second):
+        assert restored[note]["revision"] == 3
+        for field in ("statement", "evidence", "when", "why", "questions"):
+            assert restored[note][field] == notes[note][field]
+        assert store.inspect(claims[note])["status"] == "withdrawn"
+
+
+@pytest.mark.parametrize("undo_exclusion", [False, True])
+def test_a_stale_note_refuses_the_whole_exclusion_or_undo(ledger, exclude_file, undo_exclusion):
+    first = add_note(ledger)
+    second = add_note(ledger, 2, name="two")
+    entries = [
+        {"note_id": note, "revision": 1, "reason": "No typed proof"} for note in (first, second)
+    ]
+    if undo_exclusion:
+        exclude_file("exclude-notes", entries, "--apply")
+        exclude_file("undo-exclude-notes", entries[1:], "--apply")
+    else:
+        ledger.edit(second, 1, title="Reviewed title")
+    before = dump(ledger)
+    command = "undo-exclude-notes" if undo_exclusion else "exclude-notes"
+    assert "revision" in exclude_file(command, entries, "--apply", code=1)
+    assert dump(ledger) == before
 
 
 def test_the_preview_counts_and_changes_nothing(ledger, undo):

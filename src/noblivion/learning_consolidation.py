@@ -28,6 +28,7 @@ from .learning_extract import (
     source_date,
 )
 from .learning_values import (
+    GUIDANCE_CATEGORIES,
     AnswerRefused,
     LearningError,
     ProposalRejected,
@@ -285,7 +286,10 @@ class ConsolidationLedger:
             ):
                 raise LearningError("inference cannot create preferences, instructions or controls")
         elif kind == "explicit_statement":
-            if not any(
+            if category in GUIDANCE_CATEGORIES:
+                if not self.ledger._has_typed_statement(statement, supports):
+                    raise AnswerRefused("user guidance requires a statement the user typed")
+            elif not any(
                 ref["role"] == "user"
                 and statement in ref["quote"]
                 and ref["metadata"].get("direct_user") is not False
@@ -296,7 +300,7 @@ class ConsolidationLedger:
             ref["role"] in {"user", "tool"} and statement in ref["quote"] for ref in supports
         ):
             raise LearningError("observation requires an extractive native user or tool passage")
-        if category in {"preference", "workflow", "decision"} and kind != "explicit_statement":
+        if category in GUIDANCE_CATEGORIES and kind != "explicit_statement":
             raise LearningError("user guidance requires an explicit statement")
         if category == "proven_fix":
             raise LearningError("generated claims cannot create proven-fix qualification")

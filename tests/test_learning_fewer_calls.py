@@ -140,7 +140,8 @@ def test_new_job_freezes_the_newest_contract_and_uses_larger_windows(ledger):
 
 def test_contract_1_job_resumes_with_contract_1_windows_and_calls(ledger, monkeypatch):
     """A job started under 0.1.25 (contract 1) keeps running after the upgrade."""
-    adds = many_candidates(ledger, 3, prefix="Routine context. " * 1100)
+    padding = "<hook-output>" + "Routine context. " * 1100 + "</hook-output>\n"
+    adds = many_candidates(ledger, 3, prefix=padding)
     provider = Oracle(adds)
     monkeypatch.setattr(learning_worker, "EXTRACTION_CONTRACT", 1)
     first = run(ledger, provider, max_calls=1)

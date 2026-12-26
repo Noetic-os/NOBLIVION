@@ -138,6 +138,19 @@ def _parser() -> argparse.ArgumentParser:
         help="the morning on which the night ended (YYYY-MM-DD)",
     )
     undo.add_argument("--apply", action="store_true", help="undo; without it only count")
+    for name, description in (
+        ("exclude-notes", "Exclude the listed active note revisions and record each reason."),
+        (
+            "undo-exclude-notes",
+            "Restore notes with the same exclusion file. Claims stay withdrawn. "
+            "The next merge derives them again.",
+        ),
+    ):
+        command = commands.add_parser(name, help=description, description=description)
+        command.add_argument(
+            "--file", type=Path, required=True, help="JSON list with note_id, revision and reason"
+        )
+        command.add_argument("--apply", action="store_true", help="without it, only count")
     night = commands.add_parser("night-report")
     night.add_argument("--date", type=date.fromisoformat)
     night.add_argument("--json", action="store_true")
@@ -161,7 +174,14 @@ def main(argv: list[str] | None = None) -> int:
         return _noise_scan(path, args)
     try:
         if (
-            args.command in {"exclude-injected", "exclude-noise-facts", "undo-night"}
+            args.command
+            in {
+                "exclude-injected",
+                "exclude-noise-facts",
+                "exclude-notes",
+                "undo-exclude-notes",
+                "undo-night",
+            }
             and not args.apply
         ):
             conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -452,6 +472,15 @@ def _exclude_injected(ledger: LearningLedger, projects: Path, apply: bool) -> di
 
 
 def _run(ledger: LearningLedger, args: argparse.Namespace):
+    if args.command in {"exclude-notes", "undo-exclude-notes"}:
+        from noblivion.learning_undo import exclude_notes
+
+        return exclude_notes(
+            ledger,
+            json.loads(args.file.read_text(encoding="utf-8")),
+            undo=args.command == "undo-exclude-notes",
+            apply=args.apply,
+        )
     if args.command == "exclude-noise-facts":
         return _exclude_noise_facts(ledger, args)
     if args.command == "status":

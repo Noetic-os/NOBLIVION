@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Undo the note changes that the new miner made in one night (NOBLIVION-296)."""
+"""Exclude reviewed notes and undo note changes."""
 
 from __future__ import annotations
 
@@ -7,6 +7,52 @@ import json
 from collections import Counter
 
 from noblivion import db
+
+from .learning_values import LearningError, validate_safe_text, validate_text
+
+
+def exclude_notes(ledger, entries, *, undo: bool = False, apply: bool = False) -> dict:
+    """Apply a reviewed list without revoking any of its sources."""
+    if not isinstance(entries, list):
+        raise LearningError("expected a list of note exclusions")
+    notes = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.keys() != {"note_id", "revision", "reason"}:
+            raise LearningError("invalid note exclusion")
+        note_id = validate_text(entry["note_id"], "note id")
+        revision = entry["revision"]
+        if type(revision) is not int or revision < 1:
+            raise LearningError("invalid note revision")
+        if note_id in notes:
+            raise LearningError("duplicate note id")
+        reason = validate_text(entry["reason"], "exclusion reason")
+        validate_safe_text(reason)
+        notes[note_id] = (revision, reason)
+
+    if apply:
+        status = "excluded" if undo else "active"
+        with db.write_tx(ledger.conn):
+            for note_id, (revision, reason) in notes.items():
+                expected_revision = revision + 1 if undo else revision
+                row = ledger.conn.execute(
+                    "SELECT * FROM learning_notes WHERE note_id=?", (note_id,)
+                ).fetchone()
+                if (
+                    not row
+                    or row["status"] != status
+                    or row["revision"] != expected_revision
+                    or (
+                        undo
+                        and ledger._revision_details(note_id, expected_revision).get("reason")
+                        != reason
+                    )
+                ):
+                    raise LearningError("note status or revision does not match the exclusion list")
+                if undo:
+                    _restore(ledger, row, revision)
+                else:
+                    ledger._set_status(row, "excluded", reason=reason)
+    return {"count": len(notes), "dry_run": not apply}
 
 
 def undo_night(ledger, start: float, until: float, *, apply: bool = False) -> dict:
