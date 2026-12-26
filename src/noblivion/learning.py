@@ -330,14 +330,20 @@ class LearningLedger:
             )
             source_ids = []
             new_sources = 0
+            content_chars = 0
+            refused = 0
             seq = None
             if not skipped:
-                validate_safe_text(serialized)
+                validate_safe_text(
+                    canonical_json({k: v for k, v in payload.items() if k != "records"})
+                )
                 for record in records:
                     if not isinstance(record, dict):
                         raise LearningError("source must be an object")
                     source_id = validate_text(record.get("source_id"), "source_id")
-                    content = validate_text(record.get("content"), "source content", MAX_CONTENT)
+                    content = record.get("content")
+                    if not isinstance(content, str):
+                        raise LearningError("invalid source content")
                     sha256 = text_hash(content)
                     if record.get("source_hash") != sha256:
                         raise LearningError("source hash mismatch")
@@ -348,6 +354,15 @@ class LearningLedger:
                     metadata = record.get("metadata", {})
                     if not isinstance(metadata, dict):
                         raise LearningError("invalid source metadata")
+                    try:
+                        validate_text(content, "source content", MAX_CONTENT)
+                        validate_safe_text(canonical_json(record))
+                    except LearningError:
+                        record_refused = True
+                        refused += 1
+                    else:
+                        record_refused = False
+                        content_chars += len(content)
                     metadata = {
                         **metadata,
                         **{
@@ -392,7 +407,9 @@ class LearningLedger:
                             metadata_json,
                         ):
                             raise LearningError("source identity collision")
-                    else:
+                    if record_refused:
+                        continue
+                    if previous is None:
                         new_sources += 1
                         if seq is None:
                             seq = learning_ranges.next_seq(
@@ -433,11 +450,16 @@ class LearningLedger:
                         max(seqs),
                         now,
                         job_id,
-                        sum(len(record["content"]) for record in records),
+                        content_chars,
                     )
                 else:
                     self._explicit_job(
-                        job_id, batch_id, (project, root, session, client), now, records, source_ids
+                        job_id,
+                        batch_id,
+                        (project, root, session, client),
+                        now,
+                        content_chars,
+                        source_ids,
                     )
             self.conn.execute(
                 "INSERT INTO learning_cursors VALUES (?,?,?,?,?,?,?) "
@@ -450,10 +472,11 @@ class LearningLedger:
                 "accepted": True,
                 "duplicate": False,
                 "skipped": skipped,
+                "refused": refused,
                 "job_id": job_id,
             }
 
-    def _explicit_job(self, job_id, batch_id, scope, now, records, source_ids) -> None:
+    def _explicit_job(self, job_id, batch_id, scope, now, total, source_ids) -> None:
         """A source stored before schema 7 has no sequence number: link each one by a row."""
         project, root, session, client = scope
         # Conversation evidence often crosses hook batches. Attach earlier
@@ -465,7 +488,6 @@ class LearningLedger:
             "ORDER BY created_at DESC,rowid DESC LIMIT 64",
             (project, root, session, client),
         ).fetchall()
-        total = sum(len(record["content"]) for record in records)
         context = []
         for previous in prior:
             if previous["id"] not in source_ids and total + previous["size"] <= 120 * 1024:

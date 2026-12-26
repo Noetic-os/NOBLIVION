@@ -87,7 +87,7 @@ def test_database_size_and_pending_age_are_reported_without_content(installed):
     assert "private" not in jobs["message"]
 
 
-def test_active_wal_size_is_visible_without_claiming_current_job_counts(installed):
+def test_wal_size_is_visible_without_shm_or_current_job_counts(installed):
     database = installed[0] / config.DB_FILE
     wal = database.with_name(database.name + "-wal")
     wal.write_bytes(b"busy")
@@ -95,6 +95,34 @@ def test_active_wal_size_is_visible_without_claiming_current_job_counts(installe
     assert "WAL bytes: 4" in result["checks"]["database_size"]["message"]
     assert result["checks"]["learning_jobs"]["status"] == "unavailable"
     assert wal.read_bytes() == b"busy"
+
+
+def test_running_store_reports_job_counts_from_wal_without_changing_files(installed):
+    database = installed[0] / config.DB_FILE
+    conn = db.open_db(database)
+    try:
+        now = time.time()
+        with db.write_tx(conn):
+            conn.execute(
+                "INSERT INTO learning_batches VALUES ('b','hash','private','root','s',0,?)", (now,)
+            )
+            conn.execute(
+                "INSERT INTO learning_jobs "
+                "(id,batch_id,project,root,session_id,created_at,updated_at) "
+                "VALUES ('j','b','private','root','s',?,?)",
+                (now, now),
+            )
+        before = {p.name: p.stat().st_size for p in installed[0].glob(config.DB_FILE + "*")}
+        assert before[config.DB_FILE + "-wal"] > 0
+        assert before[config.DB_FILE + "-shm"] > 0
+        checks = report(installed)["checks"]
+        assert checks["database_schema"]["status"] == "pass"
+        assert checks["database_foreign_keys"]["status"] == "pass"
+        assert checks["learning_jobs"]["status"] == "pass"
+        assert "pending=1" in checks["learning_jobs"]["message"]
+        assert {p.name: p.stat().st_size for p in installed[0].glob(config.DB_FILE + "*")} == before
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize(

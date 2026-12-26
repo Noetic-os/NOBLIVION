@@ -38,10 +38,12 @@ fixed messages instead of settings values, tokens, note contents or private
 paths. On an unknown filesystem it reports the check as unavailable rather
 than claiming that SQLite WAL is safe on a network mount.
 
-Offline SQLite checks require a checkpointed database. An active WAL or
-rollback journal makes them unavailable because immutable inspection could
-otherwise report stale data. Doctor does not force a checkpoint or stop the
-store. Re-run against a safely obtained checkpointed copy when needed.
+Doctor can check the database while the store runs. It then reads the live
+write-ahead log (WAL) and changes no file size. The checks are unavailable when
+a WAL has data but its `-shm` file is missing, and when a rollback journal has
+data, because a read could then change files or report stale data. Doctor does
+not force a checkpoint or stop the store. In these cases, run it again against
+a safely obtained checkpointed copy.
 
 ### Duplicate notes
 

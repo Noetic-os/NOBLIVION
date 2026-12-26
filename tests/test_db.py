@@ -142,6 +142,22 @@ def test_store_mode_migrates_an_old_schema_with_backup(tmp_path):
     assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
 
 
+def test_schema_ten_indexes_job_sources_by_source_id(tmp_path, monkeypatch):
+    path = tmp_path / "store.db"
+    migrations = db.load_migrations()
+    with monkeypatch.context() as old:
+        old.setattr(db, "load_migrations", lambda: migrations[:9])
+        db.open_db(path, create=True).close()
+    conn = db.open_db(path)
+    try:
+        assert db.user_version(conn) == 10
+        columns = conn.execute("PRAGMA index_info(learning_job_sources_source)").fetchall()
+        assert [row[2] for row in columns] == ["source_id"]
+    finally:
+        conn.close()
+    assert list((tmp_path / "backups").glob("noblivion-v9-*.db"))
+
+
 def test_backups_in_one_clock_tick_are_distinct_complete_snapshots(tmp_path, monkeypatch):
     path = tmp_path / "noblivion.db"
     conn = db.open_db(path, create=True)

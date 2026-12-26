@@ -123,7 +123,10 @@ def capture(store, payload: dict) -> dict:
     if project != store.namespace or not permitted(settings, project, root):
         raise ValueError("learning is disabled for this scope")
     with store.connection() as conn:
-        return LearningLedger(conn).capture_batch(dict(payload, project=project))
+        receipt = LearningLedger(conn).capture_batch(dict(payload, project=project))
+    if receipt.get("refused"):
+        log.info("learning capture refused %d records", receipt["refused"])
+    return receipt
 
 
 def memory_dirs(data_dir: Path, namespace: str) -> list[Path]:
