@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+## 0.1.59 - 2026-12-26
+
 - Learning capture skips blank or unsafe records, counts refusals, and saves the other records. A queue drain keeps refused batches for retry and delivers the other due batches with a short pause between sends. It stops after 32 refusals or a delivery failure. Schema version 10 adds an index that speeds up learning prune. Doctor shows pending learning jobs while the store runs (NOBLIVION-143).
 - A consolidation job skips a support or equivalence check when an old guidance claim lacks typed user proof. The job records the reason and continues (NOBLIVION-302).
 - Learning capture skips request blobs, compact summaries and agent briefs. Preferences, workflows and decisions need typed user proof for older miner results, edits that change text or evidence, and explicit claims. `noblivion learning exclude-notes --file <json>` counts reviewed notes. Add `--apply` to exclude them, record the reasons and withdraw their claims. Use `undo-exclude-notes` with the same file to restore the notes. The next merge derives their claims again (NOBLIVION-302).
