@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -250,6 +251,70 @@ def test_secret_rejected_before_spool_and_cursor_advances(cfg, tmp_path):
     assert spool.conn.execute("SELECT count(*) FROM rejected").fetchone()[0] == 1
     assert not any(secret in str(tuple(row)) for row in spool.conn.execute("SELECT * FROM batches"))
     assert spool.capture(event(cfg, "Stop", transcript_path=str(path)))["chunks"] == 0
+    spool.close()
+
+
+def test_capture_does_not_queue_blank_parts(cfg):
+    spool = capture.Spool(cfg)
+    spool.capture(event(cfg))
+    text = "Start" + " " * (capture.CHUNK_CHARS * 2) + "End"
+    spool.capture(event(cfg, "UserPromptSubmit", prompt=text, event_id="long-prompt"))
+    assert [part["part_index"] for part in records(spool)] == [0, 3]
+    spool.close()
+
+
+@pytest.mark.parametrize("later_status,sent,pending,attempts", [(200, 40, 1, 41), (403, 0, 41, 32)])
+def test_cli_drain_continues_after_refusals(
+    cfg, tmp_path, monkeypatch, capsys, later_status, sent, pending, attempts
+):
+    spool = capture.Spool(cfg)
+    spool.capture(event(cfg))
+    for index in range(41):
+        spool.capture(
+            event(cfg, "UserPromptSubmit", prompt="Keep this evidence.", event_id=str(index))
+        )
+    first_id = spool.conn.execute("SELECT id FROM batches ORDER BY created,id").fetchone()[0]
+    config = tmp_path / "delivery.json"
+    config.write_text(json.dumps(cfg))
+    delivered = []
+    pauses = []
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, method, path, body, headers):
+            assert (method, path) == ("POST", "/learning/capture")
+            delivered.append(json.loads(body)["batch_id"])
+
+        def getresponse(self):
+            batch_id = delivered[-1]
+            receipt = {"accepted": True, "batch_id": batch_id}
+            return SimpleNamespace(
+                status=400 if batch_id == first_id else later_status,
+                read=lambda size: json.dumps(receipt).encode(),
+            )
+
+        def close(self):
+            pass
+
+    client = SimpleNamespace(connect=lambda *args: ("http://127.0.0.1:1234", "token"))
+    monkeypatch.setattr(capture, "load_module", lambda *args: client)
+    monkeypatch.setattr(capture.http.client, "HTTPConnection", Connection)
+    monkeypatch.setattr(capture.time, "sleep", pauses.append)
+    monkeypatch.setattr(capture.sys, "argv", ["capture", "--config", str(config), "--drain"])
+    assert capture.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"sent": sent, "pending": pending}
+    assert delivered[0] == first_id and len(set(delivered)) == len(delivered) == attempts
+    assert pauses == [0.05] * (attempts - 1)
+    retried = spool.conn.execute(
+        "SELECT id,attempts,next_attempt,error FROM batches WHERE attempts>0 ORDER BY created,id"
+    ).fetchall()
+    assert [row["id"] for row in retried] == ([first_id] if sent else delivered)
+    assert all(
+        row["attempts"] == 1 and row["next_attempt"] > 0 and row["error"] == "CaptureRefused"
+        for row in retried
+    )
     spool.close()
 
 

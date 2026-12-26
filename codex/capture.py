@@ -41,6 +41,10 @@ class SpoolFull(OSError):
     """Capture stays unacknowledged until local spool capacity is available."""
 
 
+class CaptureRefused(OSError):
+    """The store refused this batch."""
+
+
 def spool_folder(cfg: dict) -> Path:
     return (
         Path(cfg["state_dir"])
@@ -494,6 +498,8 @@ class Spool:
                 start = part * step
                 end = min(len(content), start + CHUNK_CHARS)
                 text = content[start:end]
+                if not text.strip():
+                    continue
                 records.append(
                     {
                         **item,
@@ -654,12 +660,14 @@ class Spool:
             raise
         return {"status": "captured", "chunks": count}
 
-    def drain(self, send=None, limit: int = 16) -> dict:
+    def drain(self, send=None, limit: int | None = None) -> dict:
         """A failed/ambiguous receipt retains the batch. Replays use identical IDs."""
+        pause = send is None
         send = send or (lambda payload: deliver(self.cfg, payload))
         sent = 0
+        refused = 0
         after = None
-        while sent < limit:
+        while refused < 32 and (limit is None or sent < limit):
             params: list[Any] = [time.time()]
             condition = ""
             if after is not None:
@@ -680,6 +688,8 @@ class Spool:
                 # work from another session, even across many pages of batches.
                 if not allowed(self.cfg, payload["session_id"]):
                     continue
+                if pause and (sent or refused):
+                    time.sleep(0.05)
                 try:
                     result = send(payload)
                     if (
@@ -699,11 +709,16 @@ class Spool:
                                 row["id"],
                             ),
                         )
-                    return {"sent": sent, "pending": self.status()["pending"]}
+                    if not isinstance(exc, CaptureRefused):
+                        return {"sent": sent, "pending": self.status()["pending"]}
+                    refused += 1
+                    if refused == 32:
+                        break
+                    continue
                 with self.conn:
                     self.conn.execute("DELETE FROM batches WHERE id=?", (row["id"],))
                 sent += 1
-                if sent >= limit:
+                if limit is not None and sent >= limit:
                     break
         return {
             "sent": sent,
@@ -751,6 +766,8 @@ def deliver(cfg: dict, payload: dict) -> dict:
             {"Authorization": "Bearer " + token, "Content-Type": "application/json"},
         )
         response = conn.getresponse()
+        if 400 <= response.status < 500:
+            raise CaptureRefused("capture batch refused")
         if response.status != 200:
             raise OSError("capture not acknowledged")
         return json.loads(response.read(65536))

@@ -3,8 +3,7 @@
 
 Exit codes: 0 means no findings, 1 means a warning/failure, and 2 means an
 unavailable check (or invalid arguments). An unavailable check takes precedence.
-SQLite checks deliberately decline an active WAL rather than create shared files
-or report an immutable read of an obsolete database as current.
+SQLite checks read a non-empty WAL only while its shared-memory file exists.
 """
 
 from __future__ import annotations
@@ -156,7 +155,7 @@ ENV_KEYS = {
 
 
 # Expected metadata from the packaged schema. A regression test detects drift.
-_SCHEMA_MANIFEST_VERSION = 9
+_SCHEMA_MANIFEST_VERSION = 10
 _REQUIRED_COLUMNS = {
     "chunk_vectors": frozenset("chunk_id model dim content_hash blob rev".split()),
     "dedup_actions": frozenset(
@@ -278,6 +277,7 @@ _REQUIRED_INDEXES = {
     "learning_evidence_source": "learning_evidence",
     "learning_extraction_pages_status": "learning_extraction_pages",
     "learning_job_ranges_scope": "learning_job_ranges",
+    "learning_job_sources_source": "learning_job_sources",
     "learning_jobs_due": "learning_jobs",
     "learning_notes_current": "learning_notes",
     "learning_sources_revoked_hash": "learning_sources",
@@ -543,16 +543,20 @@ def _database(
         return unavailable, unavailable
     try:
         wal = path.with_name(path.name + "-wal")
-        if wal.exists() and wal.stat().st_size:
+        shm = path.with_name(path.name + "-shm")
+        active_wal = wal.exists() and wal.stat().st_size > 0
+        if active_wal and (wal.is_symlink() or shm.is_symlink() or not shm.is_file()):
             return (("unavailable", "Active WAL prevents a side-effect-free database check."),) * 2
-        # immutable=1 prevents SQLite creating WAL/SHM even on a read-only URI.
         journal = path.with_name(path.name + "-journal")
         if journal.exists() and journal.stat().st_size:
             return (
                 ("unavailable", "Rollback journal prevents a side-effect-free database check."),
             ) * 2
         before = path.stat()
-        uri = "file:" + quote(str(path.resolve())) + "?mode=ro&immutable=1"
+        uri = "file:" + quote(str(path.resolve())) + "?mode=ro"
+        if not active_wal:
+            # Prevent SQLite from creating WAL/SHM for a closed database.
+            uri += "&immutable=1"
         deadline = time.monotonic() + timeout
         conn = sqlite3.connect(uri, uri=True, timeout=timeout)
         try:
@@ -567,15 +571,6 @@ def _database(
                 if version == latest == _SCHEMA_MANIFEST_VERSION and _schema_present(conn)
                 else ("fail", "Database schema differs from this installation.")
             )
-            try:
-                violation = conn.execute("PRAGMA foreign_key_check").fetchone()
-                foreign = (
-                    ("pass", "No foreign key violation was found.")
-                    if violation is None
-                    else ("fail", "Database has a foreign key violation.")
-                )
-            except sqlite3.Error:
-                foreign = unavailable
             jobs = unavailable
             try:
                 counts = dict(
@@ -596,11 +591,20 @@ def _database(
                 )
             except sqlite3.Error:
                 pass
+            try:
+                violation = conn.execute("PRAGMA foreign_key_check").fetchone()
+                foreign = (
+                    ("pass", "No foreign key violation was found.")
+                    if violation is None
+                    else ("fail", "Database has a foreign key violation.")
+                )
+            except sqlite3.Error:
+                foreign = unavailable
             after = path.stat()
             if (
                 (before.st_ino, before.st_size, before.st_mtime_ns)
                 != (after.st_ino, after.st_size, after.st_mtime_ns)
-                or (wal.exists() and wal.stat().st_size)
+                or (not active_wal and wal.exists() and wal.stat().st_size)
                 or (journal.exists() and journal.stat().st_size)
             ):
                 return (("unavailable", "Database changed during read-only inspection."),) * 2

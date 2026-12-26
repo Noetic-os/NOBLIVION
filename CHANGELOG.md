@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- Learning capture skips blank or unsafe records, counts refusals, and saves the other records. A queue drain keeps refused batches for retry and delivers the other due batches with a short pause between sends. It stops after 32 refusals or a delivery failure. Schema version 10 adds an index that speeds up learning prune. Doctor shows pending learning jobs while the store runs (NOBLIVION-143).
+
 ## 0.1.58 - 2026-12-26
 
 - The offline miner checks one lesson per request, rejects one-message preferences, code-only proof, pasted user text and unquoted numbers, and drops claims that the check marks as unquoted (NOBLIVION-295). It also checks standing rules, quoted commands, comments, sentence boundaries and negation. A second request checks for contradictions and lasting use. A one-token gate checks usefulness and support before these requests.

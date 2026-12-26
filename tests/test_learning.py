@@ -6,11 +6,13 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from noblivion import db, learning_cli
+from noblivion import db, learning_cli, learning_runtime
 from noblivion.learning import (
     BudgetExceeded,
     BudgetLimits,
@@ -154,11 +156,44 @@ def test_no_cross_session_context(ledger):
     assert [s["id"] for s in ledger.claim("worker")["sources"]] == ["source-2"]
 
 
-def test_secrets_rejected_before_source_cursor_or_receipt(ledger):
+def test_secrets_outside_records_rejected_before_source_cursor_or_receipt(ledger):
+    payload = {**batch(), "extra": "My password is synthetic-fixture-only."}
     with pytest.raises(LearningError, match="unsafe"):
-        ledger.capture_batch(batch(text="My password is synthetic-fixture-only."))
+        ledger.capture_batch(payload)
     for table in ("learning_sources", "learning_batches", "learning_jobs", "learning_cursors"):
         assert ledger.conn.execute("SELECT count(*) FROM " + table).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("keep_good", [True, False])
+def test_capture_refuses_only_invalid_records(ledger, monkeypatch, caplog, tmp_path, keep_good):
+    payload = batch()
+    if not keep_good:
+        payload["records"].clear()
+    for number, content in enumerate(
+        [" \n\t", "NUL\x00inside", "a" * 65537, "My password is synthetic-fixture-only."], 2
+    ):
+        payload["records"].extend(batch(number, content)["records"])
+    [unsafe_metadata] = batch(6)["records"]
+    unsafe_metadata["metadata"]["extra"] = "My password is synthetic-fixture-only."
+    payload["records"].append(unsafe_metadata)
+    store = SimpleNamespace(
+        data_dir=tmp_path, namespace="test", connection=lambda: nullcontext(ledger.conn)
+    )
+    monkeypatch.setattr(learning_runtime, "permitted", lambda *args: True)
+    with caplog.at_level("INFO", logger="noblivion.learning"):
+        receipt = learning_runtime.capture(store, payload)
+        replay = learning_runtime.capture(store, payload)
+    assert receipt["accepted"] and receipt["refused"] == 5
+    assert replay["duplicate"] and replay["job_id"] == receipt["job_id"]
+    assert bool(receipt["job_id"]) == keep_good
+    assert caplog.messages == ["learning capture refused 5 records"]
+    assert [row[0] for row in ledger.conn.execute("SELECT id FROM learning_sources")] == (
+        ["source-1"] if keep_good else []
+    )
+    assert ledger.conn.execute("SELECT offset FROM learning_cursors").fetchone()[0] == 100
+    unsafe_metadata["metadata"]["extra"] += " Changed."
+    with pytest.raises(LearningError, match="batch identity collision"):
+        learning_runtime.capture(store, payload)
 
 
 def test_source_and_job_survive_reopen(ledger, tmp_path):
