@@ -15,7 +15,8 @@ from collections import Counter, OrderedDict
 from threading import Lock
 
 from .learning_extract import ValidationError, _schema_object
-from .learning_miner import Miner, ebnf, unsafe
+from .learning_miner import Miner, ebnf, support_verdict, unsafe
+from .learning_miner_gate import SUPPORT_REPLY_FAULTS
 from .learning_worker import ProviderError
 
 LOG = logging.getLogger("noblivion.learning")
@@ -102,7 +103,9 @@ class _Provider:
         try:
             return self._replayed(kind, messages, max_tokens, timeout, options)
         except Exception as exc:
-            if isinstance(exc, ProviderError) and exc.reason in MINER_FAULTS:
+            if options.get("thinking") or (
+                isinstance(exc, ProviderError) and exc.reason in MINER_FAULTS
+            ):
                 raise
             raise _StopJob(exc) from exc
 
@@ -111,15 +114,24 @@ class _Provider:
         key = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
         replies, index = self.replies.setdefault(key, []), self.used[key]
         if index == len(replies):
+            replies.append(None)
+        reply = replies[index]
+        if reply is None:
+            thinking = options.get("thinking")
             try:
-                replies.append(self.call(kind, messages, max_tokens, timeout, options))
+                reply = self.call(kind, messages, max_tokens, timeout, options)
             except ProviderError as exc:
+                if thinking and exc.reason in SUPPORT_REPLY_FAULTS:
+                    self.used[key] += 1
+                    raise
                 if exc.reason != "length":
                     raise  # a timeout is not an answer: the next request asks again
                 # A new object: the caught one holds the frames with the request text.
-                replies.append(ProviderError("length", tokens=exc.tokens, output=exc.output))
+                reply = ProviderError("length", tokens=exc.tokens, output=exc.output)
+            # Leave a gap for an unusable verdict so the next run asks for it again.
+            if not thinking or support_verdict(reply.content) is not None:
+                replies[index] = reply
         self.used[key] += 1
-        reply = replies[index]
         if isinstance(reply, ProviderError):
             raise ProviderError(reply.reason, tokens=reply.tokens, output=reply.output)
         return reply
@@ -204,12 +216,26 @@ def run_miner(worker, job: dict, state: dict) -> dict | None:
         if str(exc) != "unsafe miner result":
             raise
         raise ValidationError("unsafe miner result") from None
-    state["miner"]["dropped"] = len(output["dropped"])
+    kept = []
+    rejected = 0
+    for lesson in output["kept"]:
+        # A strengthen adds evidence to the existing text. Add and update write
+        # the final text returned by the miner, including any earlier trim.
+        if output["compare"][lesson["id"]]["action"] in ("add", "update"):
+            sure = miner.support_sure(lesson)
+            if sure is None:
+                rejected += 1
+                continue
+            lesson = {**lesson, "support_sure": sure}
+        kept.append(lesson)
+    if rejected:
+        state["miner"]["rejected"] = {"support_looks": rejected}
+    state["miner"]["dropped"] = len(output["dropped"]) + rejected
     ledger.checkpoint(ident, lease, state)
     results = ledger.save_lessons(
         ident,
         lease,
-        output["kept"],
+        kept,
         output["compare"],
         notes,
         enqueue_consolidation=worker.settings.enable_consolidation,

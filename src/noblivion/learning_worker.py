@@ -1009,6 +1009,9 @@ class OpenAICompatibleProvider:
         response_schema=None,
         grammar=None,
         reasoning_effort=None,
+        thinking=False,
+        temperature=0,
+        seed=None,
     ) -> ProviderResponse:
         if reasoning_effort is None:
             reasoning_effort = self.reasoning_effort
@@ -1017,10 +1020,14 @@ class OpenAICompatibleProvider:
         payload = {
             "model": self.model,
             "messages": messages,
-            "temperature": 0,
+            "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        if grammar is not None:
+        if thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+            if seed is not None:
+                payload["seed"] = seed
+        elif grammar is not None:
             payload["structured_outputs"] = {"grammar": grammar}
         else:
             payload["response_format"] = (
@@ -1035,7 +1042,8 @@ class OpenAICompatibleProvider:
                 if response_schema is not None
                 else {"type": "json_object"}
             )
-        payload["reasoning_effort"] = reasoning_effort
+        if not thinking:
+            payload["reasoning_effort"] = reasoning_effort
         raw = self._post(payload, timeout)
         try:
             choice = raw["choices"][0]
@@ -1054,7 +1062,9 @@ class OpenAICompatibleProvider:
                 raise ProviderError("invalid")
             if finish != "stop":
                 raise ProviderError("incomplete", tokens=tokens, output=output)
-            content = choice["message"]["content"]
+            content = (
+                choice["message"].get("content") or "" if thinking else choice["message"]["content"]
+            )
             if not isinstance(content, str):
                 raise ProviderError("invalid", tokens=tokens, output=output)
             if not content.strip():

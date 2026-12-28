@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from .learning_context import secret_in_text
 from .learning_extract import (
+    ValidationError,
     _schema_object,
     contains_authority,
     contains_injection,
@@ -23,6 +24,11 @@ from .learning_miner_gate import (
     ADDED_PROMPT,
     SAME_LIMIT,
     SAME_PROMPT,
+    SUPPORT_LOOKS,
+    SUPPORT_MAX_TOKENS,
+    SUPPORT_MIN_SURE,
+    SUPPORT_PROMPT,
+    SUPPORT_REPLY_FAULTS,
     SUPPORTED_LIMIT,
     SUPPORTED_PROMPT,
     SURE_LIMIT,
@@ -1168,6 +1174,34 @@ def comparison_decision(request, answer):
     return {"action": action, "note": target, "reason": reason}
 
 
+def support_verdict(content: str) -> dict | None:
+    """Return the last verdict if it is usable."""
+    decoder = json.JSONDecoder()
+    verdict, start = None, 0
+    while (start := content.find("{", start)) != -1:
+        try:
+            candidate, start = decoder.raw_decode(content, start)
+        except (ValueError, RecursionError):
+            start += 1
+            continue
+        if "supported" in candidate:
+            verdict = candidate
+    if verdict is None:
+        return None
+    if verdict["supported"] is False:
+        return verdict
+    sure, kind = verdict.get("sure"), verdict.get("kind")
+    if (
+        verdict["supported"] is True
+        and type(sure) in (int, float)
+        and 0 <= sure <= 100
+        and isinstance(kind, str)
+        and kind.strip()
+    ):
+        return verdict
+    return None
+
+
 class Miner:
     """One synchronous driver. The caller supplies the provider and optional wait hook."""
 
@@ -1560,6 +1594,48 @@ class Miner:
             if score >= SAME_LIMIT:
                 return match
         return {"action": "add", "reason": f"gate_same: {score:.2f}"}
+
+    def support_sure(self, lesson):
+        """Check the final lesson against its quotes. Return the lowest passing certainty."""
+        payload = {
+            **{name: lesson[name] for name in ("title", "when", "lesson")},
+            "quotes": [{"role": q["role"], "quote": q["quote"]} for q in lesson["quotes"]],
+        }
+        messages = [
+            {"role": "system", "content": SUPPORT_PROMPT},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ]
+        if unsafe_request(messages):
+            raise ValidationError("unsafe final provider context")
+        lowest = 100
+        for look, first in enumerate(SUPPORT_LOOKS):
+            # Keep each retry seed distinct from the original looks and other retries.
+            retry_seed = len(SUPPORT_LOOKS) + 2 * look + 1
+            for temperature, seed in (first, (0.7, retry_seed), (0.7, retry_seed + 1)):
+                if self.before_call:
+                    self.before_call()
+                try:
+                    reply = self.provider.complete(
+                        messages,
+                        max_tokens=SUPPORT_MAX_TOKENS,
+                        timeout=300,
+                        thinking=True,
+                        temperature=temperature,
+                        seed=seed,
+                    )
+                except ProviderError as exc:
+                    if exc.reason not in SUPPORT_REPLY_FAULTS:
+                        raise
+                    continue
+                verdict = support_verdict(reply.content)
+                if verdict is not None:
+                    break
+            else:
+                raise ProviderError("incomplete")
+            if verdict["supported"] is False or verdict["sure"] < SUPPORT_MIN_SURE:
+                return None
+            lowest = min(lowest, verdict["sure"])
+        return lowest
 
     def read(self, rows):
         """Recover lost read requests by splitting at row borders."""

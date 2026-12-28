@@ -2012,6 +2012,7 @@ class LearningLedger:
         """Check one lesson against the stored sources and return its note fields."""
         from .learning_miner import CATEGORIES as LESSON_CATEGORIES
         from .learning_miner import human_spans, unsafe
+        from .learning_miner_gate import SUPPORT_MIN_SURE
 
         if not isinstance(lesson, dict) or unsafe(lesson):
             raise LearningError("unsafe or invalid lesson")
@@ -2055,7 +2056,7 @@ class LearningLedger:
 
         if category in {"preference", "workflow", "decision"} and not any(map(typed, evidence)):
             raise LearningError("user guidance requires a quote that the user typed")
-        return {
+        note = {
             "category": category,
             "scope": scope if category in {"preference", "workflow"} else "project",
             "title": lesson["title"],
@@ -2067,6 +2068,12 @@ class LearningLedger:
             "effective_at": None,
             "evidence": evidence,
         }
+        if "support_sure" in lesson:
+            sure = lesson["support_sure"]
+            if type(sure) not in (int, float) or not SUPPORT_MIN_SURE <= sure <= 100:
+                raise LearningError("invalid lesson support certainty")
+            note["support_sure"] = sure
+        return note
 
     def _save_lesson(
         self,
@@ -2402,7 +2409,9 @@ class LearningLedger:
         )
         snapshot = dict(note)
         snapshot["details"] = {
-            key: decision[key] for key in ("correction", "proof", "restored") if key in decision
+            key: decision[key]
+            for key in ("correction", "proof", "restored", "support_sure")
+            if key in decision
         }
         self.conn.execute(
             "INSERT INTO learning_revisions(note_id,revision,action,snapshot,created_at,"

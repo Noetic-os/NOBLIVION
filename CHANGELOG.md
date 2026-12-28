@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- Before the night miner saves new or revised lesson text, three checks must each confirm that the quotes support the lesson with at least 95 percent certainty. The miner stops at the first valid rejection and counts it. It retries an unusable reply twice, then leaves the job for retry if it still has no usable reply. Each saved revision records the lowest certainty (NOBLIVION-296).
+
 ## 0.1.59 - 2026-12-26
 
 - Learning capture skips blank or unsafe records, counts refusals, and saves the other records. A queue drain keeps refused batches for retry and delivers the other due batches with a short pause between sends. It stops after 32 refusals or a delivery failure. Schema version 10 adds an index that speeds up learning prune. Doctor shows pending learning jobs while the store runs (NOBLIVION-143).

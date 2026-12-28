@@ -5,6 +5,7 @@ import json
 import logging
 import sqlite3
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -39,6 +40,8 @@ from noblivion.learning_worker import (
     WorkerSettings,
 )
 from test_learning_miner import (
+    EXTRA,
+    LONG_RULE,
     RULE,
     add,
     compare_answer,
@@ -46,6 +49,7 @@ from test_learning_miner import (
     proposal,
     questions,
     read,
+    unsupported,
     unsure,
     yes,
 )
@@ -65,6 +69,8 @@ SCHEMAS = {
     for schema in (READ_SCHEMA, CHECK_SCHEMA, JUDGE_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
 }
 LIMITS = BudgetLimits(max_calls=1000, max_seconds=10**7, max_tokens=10**9)
+SUPPORT_YES = '{"supported": true, "sure": 95, "kind": "none"}'
+SUPPORT_NO = '{"supported": false, "sure": 100, "kind": "changed condition"}'
 
 
 class Model:
@@ -106,7 +112,15 @@ class Model:
         grammar=None,
         response_schema=None,
         reasoning_effort=None,
+        thinking=False,
+        temperature=0,
+        seed=None,
     ):
+        if thinking:
+            assert timeout == 300 and max_tokens == 6000
+            assert grammar is response_schema is reasoning_effort is None
+            request = {"messages": messages, "temperature": temperature, "seed": seed}
+            return self.answer("support", request, lambda: ProviderResponse(SUPPORT_YES, 700))
         if grammar is None:
             self.old += 1
             self.before_old()
@@ -160,6 +174,219 @@ def notes(store):
     return [row["statement"] for row in rows(store, "SELECT statement FROM learning_notes")]
 
 
+def support_requests(model):
+    return [json.loads(request) for kind, request in model.sent if kind == "support"]
+
+
+@pytest.mark.parametrize(
+    "look,answer",
+    [
+        (1, SUPPORT_NO),
+        (2, SUPPORT_NO),
+        (3, SUPPORT_NO),
+        (1, '{"supported": true, "sure": 94, "kind": "none"}'),
+        (1, '{ "supported": false }'),
+        (1, '{"kind": {}, "sure": "unknown", "supported": false}'),
+        (1, SUPPORT_YES + '\n{ "kind": [], "supported": false }'),
+    ],
+)
+def test_support_looks_stop_on_the_first_rejection(store, look, answer):
+    capture(store, 1, RULE)
+
+    def before(number, kind):
+        if kind == "support" and len(support_requests(model)) == look:
+            return ProviderResponse(answer, 700)
+
+    model = Model(before)
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == []
+    assert len(support_requests(model)) == look
+    assert job(store)["progress"]["miner"]["rejected"]["support_looks"] == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ProviderError("length", tokens=6000),
+        ProviderError("incomplete", tokens=700),
+        ProviderError("empty", tokens=700),
+        "No JSON in this answer.",
+        '{"sure": 95, "kind": "none"}',
+        '{"supported": true, "sure":',
+        '{"supported": 1, "sure": 95, "kind": "none"}',
+        '{"supported": true, "kind": "none"}',
+        '{"supported": true, "sure": "95", "kind": "none"}',
+        '{"supported": true, "sure": -1, "kind": "none"}',
+        '{"supported": true, "sure": 101, "kind": "none"}',
+        '{"supported": true, "sure": 95}',
+        '{"supported": true, "sure": 95, "kind": " "}',
+        '{"supported": true, "sure": 95, "kind": []}',
+    ],
+)
+def test_an_unusable_support_answer_recovers_on_the_second_try(store, answer):
+    capture(store, 1, RULE)
+    if isinstance(answer, str):
+        answer = ProviderResponse(answer, 700)
+
+    def before(number, kind):
+        if kind == "support" and len(support_requests(model)) == 2:
+            return answer
+
+    model = Model(before)
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [RULE]
+    first, broken, retry, third = support_requests(model)
+    assert retry["messages"] == broken["messages"]
+    assert retry["temperature"] == 0.7
+    assert retry["seed"] not in {first["seed"], broken["seed"], third["seed"]}
+    assert len(rows(store, "SELECT 1 FROM learning_budget")) == 2 + len(model.sent) == 14
+    assert "rejected" not in job(store)["progress"]["miner"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{ "supported": true, "sure": 95, "kind": "none" }',
+        SUPPORT_NO + '\n{\n "sure": 95, "kind": "none", "supported": true\n}\n{"extra": 1}',
+    ],
+)
+def test_support_uses_the_last_json_object_with_supported(store, answer):
+    capture(store, 1, RULE)
+    model = Model(lambda number, kind: ProviderResponse(answer, 700) if kind == "support" else None)
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [RULE]
+    assert len(support_requests(model)) == 3
+
+
+def test_three_unusable_support_answers_leave_the_batch_and_its_text_for_retry(store, monkeypatch):
+    other = "Keep the notebook on the top shelf."
+    text = f"{RULE}\n{other}"
+    capture(store, 1, text)
+    monkeypatch.setitem(
+        ANSWERS,
+        ebnf(READ_SCHEMA),
+        lambda payload, schema: read(proposal(), proposal(2, title="Notebook shelf", lesson=other)),
+    )
+    faults = iter(
+        [
+            ProviderError("empty", tokens=700),
+            ProviderResponse("No JSON", 700),
+            ProviderResponse('{"supported": true, "sure": 95}', 700),
+        ]
+    )
+
+    def before(number, kind):
+        if kind == "support" and len(support_requests(model)) > 3:
+            return next(faults)
+
+    model, memory = Model(before), MinerMemory()
+    result = run(store, model, memory=memory, batch=True)
+    assert result["status"] in {"deferred", "failed"}
+    ident = result["job_id"]
+    assert rows(store, "SELECT status FROM learning_jobs WHERE id=?", (ident,)) == [
+        {"status": "pending"}
+    ]
+    assert notes(store) == []
+    assert rows(store, "SELECT last_seq FROM learning_session_watermarks") == []
+    with store.connection() as conn:
+        [source] = LearningLedger(conn)._job_sources(ident)
+        assert source["content"] == text
+    looks = support_requests(model)
+    assert len(looks) == 6
+    for look in looks[:3]:
+        assert json.loads(look["messages"][1]["content"])["lesson"] == RULE
+    for look in looks[3:]:
+        assert json.loads(look["messages"][1]["content"])["lesson"] == other
+    assert len({look["seed"] for look in looks[3:]}) == 3
+    assert [look["temperature"] for look in looks[3:]] == [0, 0.7, 0.7]
+
+    faults = iter([ProviderResponse("Still no JSON", 700), ProviderError("incomplete", tokens=700)])
+    model.before = lambda number, kind: next(faults, None) if kind == "support" else None
+    result = run(store, model, memory=memory, batch=True)
+    assert result["status"] == "done" and result["job_id"] == ident
+    assert sorted(notes(store)) == sorted([RULE, other])
+    assert len(rows(store, "SELECT 1 FROM learning_revisions")) == 2
+    assert rows(store, "SELECT last_seq FROM learning_session_watermarks") == [{"last_seq": 1}]
+    assert support_requests(model)[6:9] == looks[3:]
+    assert [look["seed"] for look in support_requests(model)[9:]] == [2, 3]
+
+
+def test_three_support_looks_save_the_lowest_certainty_and_charge_the_budget(store):
+    capture(store, 1, RULE)
+    answers = iter([SUPPORT_YES.replace("95", "100"), SUPPORT_YES, SUPPORT_YES.replace("95", "97")])
+    model = Model(
+        lambda number, kind: (
+            ProviderResponse("Checked.\n" + next(answers), 700) if kind == "support" else None
+        )
+    )
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [RULE]
+    looks = support_requests(model)
+    assert [(look["temperature"], look["seed"]) for look in looks] == [
+        (0, None),
+        (0.7, 2),
+        (0.7, 3),
+    ]
+    for look in looks:
+        assert json.loads(look["messages"][1]["content"]) == {
+            "title": "Setup notebook",
+            "when": "During setup",
+            "lesson": RULE,
+            "quotes": [{"role": "human user", "quote": RULE}],
+        }
+    [revision] = rows(store, "SELECT snapshot FROM learning_revisions")
+    assert json.loads(revision["snapshot"])["details"]["support_sure"] == 95
+    budget = rows(store, "SELECT status,seconds FROM learning_budget ORDER BY created_at")
+    assert len(budget) == 2 + len(model.sent) == 13
+    assert budget[-3:] == [{"status": "settled", "seconds": 300}] * 3
+
+
+@pytest.mark.parametrize("reason", ["transport", "timeout", "unavailable"])
+def test_support_provider_error_leaves_the_job_and_its_source_for_retry(store, reason):
+    capture(store, 1, RULE)
+    memory = MinerMemory()
+    model = Model(
+        lambda number, kind: (
+            ProviderError(reason, tokens=700)
+            if kind == "support" and len(support_requests(model)) == 2
+            else None
+        )
+    )
+    assert run(store, model, memory=memory)["error"] == "Provider:" + reason
+    assert job(store)["status"] == "pending" and notes(store) == []
+    assert "rejected" not in job(store)["progress"]["miner"]
+    with store.connection() as conn:
+        [source] = LearningLedger(conn)._job_sources(job(store)["id"])
+        assert source["content"] == RULE
+    model.before = lambda number, kind: None
+    assert run(store, model, memory=memory)["status"] == "done"
+    assert notes(store) == [RULE]
+    assert [look["seed"] for look in support_requests(model)] == [None, 2, 2, 3]
+
+
+@pytest.mark.parametrize("limit", [{"max_calls": 11}, {"max_seconds": 3300}, {}])
+def test_support_looks_respect_the_budget_and_night_window(store, limit):
+    capture(store, 1, RULE)
+    pool, memory = manual_pool(store), MinerMemory()
+    pool.budget = replace(LIMITS, **limit)
+
+    def before(number, kind):
+        if not limit and kind == "support":
+            pool.clock = lambda: at(6, 0)
+
+    model = Model(before)
+    result = run(store, model, memory=memory, pool=pool)
+    assert result["error"] == ("BudgetExceeded" if limit else "StepAside")
+    assert len(support_requests(model)) == 1 and notes(store) == []
+    assert job(store)["status"] == "pending"
+    pool.clock = lambda: INSIDE
+    pool.budget = LIMITS
+    model.before = lambda number, kind: None
+    assert run(store, model, memory=memory, pool=pool)["status"] == "done"
+    assert notes(store) == [RULE]
+    assert [look["seed"] for look in support_requests(model)] == [None, 2, 3]
+
+
 # --- a whole job -----------------------------------------------------------
 
 
@@ -175,8 +402,10 @@ def test_a_job_ends_with_a_saved_lesson_and_every_call_is_in_the_budget(store):
     assert {row["status"] for row in budget} == {"settled"}
     # Each call reserves the 300 s and the output limit that the miner passes.
     assert {row["seconds"] for row in budget} == {300}
-    kinds = [1, 32] + [1 if kind == "letters" else MAX_OUTPUT_TOKENS for kind, _ in model.sent]
-    assert all(row["tokens"] > limit for row, limit in zip(budget, kinds, strict=True))
+    limits = {"letters": 1, "complete": MAX_OUTPUT_TOKENS, "support": 6000}
+    kinds = [1, 32] + [limits[kind] for kind, _ in model.sent]
+    assert len(budget) == len(kinds)
+    assert all(row["tokens"] > kinds[i] for i, row in enumerate(budget))
     [done] = rows(store, "SELECT progress FROM learning_jobs WHERE status='done'")
     progress = json.loads(done["progress"])
     assert "execution_fingerprint" not in progress and "existing_notes" not in progress
@@ -569,6 +798,56 @@ def with_note(store, model=None):
     return model, memory
 
 
+@pytest.mark.parametrize(
+    "answer,expected", [(SUPPORT_NO, RULE), (SUPPORT_YES, "Use the red notebook for setup.")]
+)
+def test_support_looks_check_an_update_before_replacing_the_note(
+    store, monkeypatch, answer, expected
+):
+    red = "Use the red notebook for setup."
+    capture(store, 2, RULE + "\n" + red + " {index}")
+    model, memory = Model(), MinerMemory()
+    assert run(store, model, memory=memory)["status"] == "done"
+    assert notes(store) == [RULE]
+    model.sent.clear()
+    monkeypatch.setitem(
+        ANSWERS, ebnf(READ_SCHEMA), lambda payload, schema: read(proposal(2, lesson=red))
+    )
+    monkeypatch.setitem(
+        ANSWERS,
+        ebnf(COMPARE_SCHEMA),
+        lambda payload, schema: {"decisions": [compare_answer(newer="yes")]},
+    )
+    model.before = lambda number, kind: ProviderResponse(answer, 700) if kind == "support" else None
+    result = run(store, model, memory=memory)
+    assert result["status"] == "done"
+    assert notes(store) == [expected]
+    looks = support_requests(model)
+    assert len(looks) == (3 if answer == SUPPORT_YES else 1)
+    assert all(json.loads(look["messages"][1]["content"])["lesson"] == red for look in looks)
+
+
+def test_support_looks_receive_the_text_after_a_rewrite(store, monkeypatch):
+    capture(store, 1, LONG_RULE)
+    monkeypatch.setitem(
+        ANSWERS,
+        ebnf(READ_SCHEMA),
+        lambda payload, schema: read(proposal(lesson=f"{LONG_RULE} {EXTRA}")),
+    )
+    initial = ANSWERS[ebnf(CHECK_SCHEMA)]
+
+    def check(payload, schema):
+        return (unsupported(EXTRA) if EXTRA in payload[0]["lesson"] else initial)(payload, schema)
+
+    monkeypatch.setitem(ANSWERS, ebnf(CHECK_SCHEMA), check)
+    model = Model()
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [LONG_RULE]
+    looks = support_requests(model)
+    assert len(looks) == 3
+    assert all(json.loads(look["messages"][1]["content"])["lesson"] == LONG_RULE for look in looks)
+
+
 def test_the_lessons_are_compared_by_the_vectors_of_the_store(store, monkeypatch):
     model, memory = with_note(store)
     seen = []
@@ -653,6 +932,17 @@ class Server(BaseHTTPRequestHandler):
                 )
                 top = [{"token": "A", "logprob": 0.0}, {"token": "B", "logprob": -3.0}]
                 choice["logprobs"] = {"content": [{"top_logprobs": top}]}
+            elif body.get("chat_template_kwargs"):
+                self.server.looks.append(body)
+                reply = self.server.fake.complete(
+                    body["messages"],
+                    max_tokens=body["max_tokens"],
+                    timeout=300,
+                    thinking=body["chat_template_kwargs"]["enable_thinking"],
+                    temperature=body["temperature"],
+                    seed=body.get("seed"),
+                )
+                choice["message"]["content"] = reply.content
             else:
                 reply = self.server.fake.complete(
                     body["messages"],
@@ -679,6 +969,7 @@ class Server(BaseHTTPRequestHandler):
 def test_the_worker_loops_run_the_new_miner_over_http(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
     server.fake = Model()
+    server.looks = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     store = FakeStore(tmp_path)
     capture(store, 2, RULE + " {index}")
@@ -697,6 +988,17 @@ def test_the_worker_loops_run_the_new_miner_over_http(tmp_path):
         server.server_close()
     assert RULE in notes(store)
     assert server.fake.checks == ["logprobs", "grammar"]
+    assert len(server.looks) >= 3
+    first, second, third = server.looks[:3]
+    assert first == {
+        "model": settings["provider"]["model"],
+        "messages": first["messages"],
+        "max_tokens": 6000,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    assert second == {**first, "temperature": 0.7, "seed": 2}
+    assert third == {**first, "temperature": 0.7, "seed": 3}
 
 
 # --- the night report ------------------------------------------------------
