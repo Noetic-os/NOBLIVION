@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+## 0.1.61 - 2027-01-01
+
 - The night miner tries grammar first and uses JSON schema if grammar fails. If the model changes or a JSON answer breaks the required form, the miner clears its remembered replies and checks the model server again on retry.
 - The first support check of the night miner now rejects a lesson below a score of 0.50, not 0.90. The old limit removed about half of the useful lessons of the current model. The three later support checks stay at 95 percent certainty (NOBLIVION-296).
 
