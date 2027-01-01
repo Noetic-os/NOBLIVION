@@ -1640,10 +1640,10 @@ GATE_STEPS = ["gate_useful", "gate_supported", "gate_added"]
 @pytest.mark.parametrize(
     "gates,expected,scores,steps",
     [
-        ([{"A": 0.45}, {"A": 0.9}, {"A": 0.7}], "kept", (0.45, 0.9, 0.7), GATE_STEPS),
+        ([{"A": 0.45}, {"A": 0.5}, {"A": 0.7}], "kept", (0.45, 0.5, 0.7), GATE_STEPS),
         ([{"A": 0.44}], "useful", (0.44, None, None), GATE_STEPS[:1]),
         ([{"A": 1.0}, {"B": 1.0}], "supported", (1.0, 0.0, None), GATE_STEPS[:2]),
-        ([{"A": 1.0}, {"A": 0.89}], "supported", (1.0, 0.89, None), GATE_STEPS[:2]),
+        ([{"A": 1.0}, {"A": 0.49}], "supported", (1.0, 0.49, None), GATE_STEPS[:2]),
         ([{"A": 1.0}, {"A": 1.0}, {"A": 0.69}], "added", (1.0, 1.0, 0.69), GATE_STEPS),
         ([ProviderError("invalid"), {}], "missing", (None, None, None), GATE_STEPS[:1] * 2),
         (

@@ -6,7 +6,9 @@
 # The examples are invented. The limits come from labelled lessons and fit these exact prompts:
 # a change of one example moves single scores by up to 0.3, so measure the limits again after it.
 USEFUL_LIMIT = 0.45
-SUPPORTED_LIMIT = 0.90
+# The three support looks do the exact check later. On 200 labelled lessons of the model of 2026-12-29
+# a limit of 0.90 kept 82 of 172 useful ones after the looks, and 0.50 kept 144 (NOBLIVION-296).
+SUPPORTED_LIMIT = 0.50
 ADDED_LIMIT = 0.70
 # At or above this score in both quote questions the written check is skipped. In 362 passed lessons
 # of three runs it found about three real faults, all below 0.9, at a tenth of the time.
