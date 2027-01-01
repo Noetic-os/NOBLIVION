@@ -186,6 +186,8 @@ class _Provider:
             try:
                 reply = self.call(kind, messages, max_tokens, timeout, options)
             except ProviderError as exc:
+                if exc.model is not None:  # the server answered
+                    self._check_server(exc.model)
                 if thinking and exc.reason in SUPPORT_REPLY_FAULTS:
                     self.used[key] += 1
                     raise
@@ -204,13 +206,18 @@ class _Provider:
         return reply
 
     def _check_reply(self, reply, options):
-        served = self.checked[2]
         schema = options.get("response_schema")
-        invalid = (served is not None and reply.model is not None and reply.model != served) or (
-            schema is not None
+        self._check_server(
+            reply.model,
+            invalid=schema is not None
             and not options.get("thinking")
-            and _wrong_shape(reply.content, schema)
+            and _wrong_shape(reply.content, schema),
         )
+
+    def _check_server(self, model, *, invalid=False):
+        """Stop the job when a reply, usable or not, shows another model or answer form."""
+        served = self.checked[2]
+        invalid = invalid or (served is not None and model is not None and model != served)
         if not self.worker.memory.accepts(self.name, self.checked, invalid=invalid):
             raise _StopJob(ProviderError("invalid"))
 

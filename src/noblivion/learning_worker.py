@@ -164,7 +164,7 @@ def record_mismatches(
 class ProviderError(RuntimeError):
     """Allowlisted diagnosis; never retain an HTTP body or exception message."""
 
-    def __init__(self, reason="transport", *, tokens=None, output=None):
+    def __init__(self, reason="transport", *, tokens=None, output=None, model=None):
         allowed = {
             "incomplete",
             "length",
@@ -178,6 +178,8 @@ class ProviderError(RuntimeError):
         self.tokens = tokens if type(tokens) is int and tokens >= 0 else None
         # Output token counts of a cut-off answer (output_usage), never its text.
         self.output = output if isinstance(output, dict) else None
+        # The model that the unusable reply names, as in ProviderResponse.
+        self.model = model
         super().__init__("provider output incomplete" if reason == "length" else self.reason)
 
 
@@ -826,8 +828,8 @@ class LetterResponse:
     model: str | None = None
 
 
-def _served_model(raw: dict) -> str | None:
-    model = raw.get("model")
+def _served_model(raw) -> str | None:
+    model = raw.get("model") if isinstance(raw, dict) else None
     return model if isinstance(model, str) and model else None
 
 
@@ -1052,6 +1054,7 @@ class OpenAICompatibleProvider:
         if not thinking:
             payload["reasoning_effort"] = reasoning_effort
         raw = self._post(payload, timeout)
+        served = _served_model(raw)
         try:
             choice = raw["choices"][0]
             finish = choice["finish_reason"]
@@ -1063,22 +1066,25 @@ class OpenAICompatibleProvider:
             output = output_usage(usage, choice.get("message"))
             if finish == "length":
                 raise ProviderError(
-                    "length", tokens=None if invalid_usage else tokens, output=output
+                    "length",
+                    tokens=None if invalid_usage else tokens,
+                    output=output,
+                    model=served,
                 )
             if invalid_usage:
-                raise ProviderError("invalid")
+                raise ProviderError("invalid", model=served)
             if finish != "stop":
-                raise ProviderError("incomplete", tokens=tokens, output=output)
+                raise ProviderError("incomplete", tokens=tokens, output=output, model=served)
             content = (
                 choice["message"].get("content") or "" if thinking else choice["message"]["content"]
             )
             if not isinstance(content, str):
-                raise ProviderError("invalid", tokens=tokens, output=output)
+                raise ProviderError("invalid", tokens=tokens, output=output, model=served)
             if not content.strip():
-                raise ProviderError("empty", tokens=tokens, output=output)
-            return ProviderResponse(content, tokens, output, _served_model(raw))
+                raise ProviderError("empty", tokens=tokens, output=output, model=served)
+            return ProviderResponse(content, tokens, output, served)
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
-            raise ProviderError("invalid") from exc
+            raise ProviderError("invalid", model=served) from exc
 
     def letters(self, messages, letters, *, timeout, reasoning_effort=None) -> LetterResponse:
         if reasoning_effort is None:
@@ -1097,7 +1103,7 @@ class OpenAICompatibleProvider:
             },
             timeout,
         )
-        tokens, output = None, None
+        tokens, output, served = None, None, _served_model(raw)
         try:
             choice = raw["choices"][0]
             usage = raw.get("usage", {})
@@ -1122,10 +1128,10 @@ class OpenAICompatibleProvider:
                 {key: value / total for key, value in shares.items()},
                 tokens,
                 output,
-                _served_model(raw),
+                served,
             )
         except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError):
-            raise ProviderError("invalid", tokens=tokens, output=output) from None
+            raise ProviderError("invalid", tokens=tokens, output=output, model=served) from None
 
     def probe(self, *, timeout: float) -> bool:
         """True when the chat completions path answers a one-token request.

@@ -529,6 +529,33 @@ def test_a_changed_model_server_retries_from_the_first_request(store, caplog, ki
     assert set(model.forms[old_forms:]) == {"json_schema"} and model.old == 0
 
 
+@pytest.mark.parametrize("reason", ["length", "empty", "incomplete", "invalid"])
+@pytest.mark.parametrize("kind", ["complete", "support"])
+def test_an_unusable_reply_of_another_model_is_not_an_answer(store, kind, reason):
+    """The other server obeys only the grammar; the remembered form gives no answer."""
+    capture(store, 1, RULE)
+    memory = MinerMemory()
+    model = Model(check='{"answer":"red"}', schema_check=CHECK_REPLY)
+    model.served_model = "first-model"
+
+    def change(number, call_kind):
+        if number > 1 and call_kind == kind:
+            model.check, model.served_model = CHECK_REPLY, "second-model"
+            return ProviderError(reason, tokens=9, model="second-model")
+
+    model.before = change
+    result = run(store, model, memory=memory)
+    assert result["error"] == "Provider:invalid"
+    assert (job(store)["status"], job(store)["attempts"]) == ("pending", 1)
+    assert not memory._servers and not memory._jobs
+
+    old_forms = len(model.forms)
+    model.before = lambda *_: None
+    assert run(store, model, memory=memory)["status"] == "done"
+    assert notes(store) == [RULE]
+    assert set(model.forms[old_forms:]) == {"grammar"} and model.old == 0
+
+
 def test_a_late_reply_does_not_forget_a_newer_feature_check(caplog):
     entered, release = threading.Event(), threading.Event()
 
