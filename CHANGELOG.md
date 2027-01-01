@@ -8,6 +8,8 @@ All notable changes to NOBLIVION. The format follows
 
 ## Unreleased
 
+- The night miner tries grammar first and uses JSON schema if grammar fails. If the model changes or a JSON answer breaks the required form, the miner clears its remembered replies and checks the model server again on retry.
+
 ## 0.1.60 - 2026-12-28
 
 - Before the night miner saves new or revised lesson text, three checks must each confirm that the quotes support the lesson with at least 95 percent certainty. The miner stops at the first valid rejection and counts it. It retries an unusable reply twice, then leaves the job for retry if it still has no usable reply. Each saved revision records the lowest certainty (NOBLIVION-296).

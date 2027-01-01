@@ -116,11 +116,16 @@ windows, with about 4,000 output tokens per call, about 79% of them thinking
   several for each lesson, and a call of 5 seconds still uses 300 seconds of
   `max_seconds`. The example budget above therefore permits one call a day:
   raise `max_calls`, `max_seconds` and `max_tokens` first.
-- The model server must support token probabilities (`logprobs`) and a grammar
-  (`structured_outputs`). The first job after a start checks both with two short
-  calls. If one is missing, the old miner runs until the next start; the store
-  log and the morning report each say so in one line. A server that gives no
-  answer is not a missing feature: the job waits as for each outage.
+- The new miner checks for token probabilities (`logprobs`) and a JSON answer
+  form the first time a job uses the model server. It tries grammar
+  (`structured_outputs`) first, then JSON schema (`response_format`) if
+  grammar fails. If the server lacks token probabilities or both forms fail,
+  the old miner runs until the next start. The store log and the morning report
+  show the missing feature. If the server does not answer, the job waits as it
+  does for an outage.
+- If a reply names a different model than the check, or a JSON reply breaks the
+  required form, the new miner stops the job and clears the answers it kept in
+  memory. The next retry uses a fresh feature check and starts from the first line.
 - A job that stops between two calls (window end, busy server, budget) keeps its
   attempt and starts again from its first line. The store process keeps the
   answers of such a job in memory, so the next run does not ask for them again.

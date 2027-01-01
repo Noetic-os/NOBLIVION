@@ -93,9 +93,11 @@ class Fake:
             raise answer
         return LetterResponse(answer, 100, {"completion_tokens": 1})
 
-    def complete(self, messages, *, max_tokens, timeout, grammar, reasoning_effort=None):
-        schemas = (READ_SCHEMA, CHECK_SCHEMA, JUDGE_SCHEMA, QUESTIONS_SCHEMA, COMPARE_SCHEMA)
-        schema = next(schema for schema in schemas if ebnf(schema) == grammar)
+    def complete(
+        self, messages, *, max_tokens, timeout, grammar, response_schema, reasoning_effort=None
+    ):
+        schema = response_schema
+        assert ebnf(schema) == grammar
         self.efforts.append(reasoning_effort)
         assert timeout == 300
         payload = messages[1]["content"]

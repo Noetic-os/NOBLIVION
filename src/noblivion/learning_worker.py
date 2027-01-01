@@ -815,6 +815,7 @@ class ProviderResponse:
     tokens: int | None = None
     # Output token counts of the answer (output_usage), or None when unknown.
     output: dict | None = None
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -822,6 +823,12 @@ class LetterResponse:
     content: dict[str, float]
     tokens: int | None = None
     output: dict | None = None
+    model: str | None = None
+
+
+def _served_model(raw: dict) -> str | None:
+    model = raw.get("model")
+    return model if isinstance(model, str) and model else None
 
 
 # The reasoning effort values the local provider sends (NOBLIVION-261). On a
@@ -1069,7 +1076,7 @@ class OpenAICompatibleProvider:
                 raise ProviderError("invalid", tokens=tokens, output=output)
             if not content.strip():
                 raise ProviderError("empty", tokens=tokens, output=output)
-            return ProviderResponse(content, tokens, output)
+            return ProviderResponse(content, tokens, output, _served_model(raw))
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ProviderError("invalid") from exc
 
@@ -1112,7 +1119,10 @@ class OpenAICompatibleProvider:
             if not 0 < total < math.inf:
                 raise ValueError
             return LetterResponse(
-                {key: value / total for key, value in shares.items()}, tokens, output
+                {key: value / total for key, value in shares.items()},
+                tokens,
+                output,
+                _served_model(raw),
             )
         except (KeyError, IndexError, TypeError, AttributeError, ValueError, OverflowError):
             raise ProviderError("invalid", tokens=tokens, output=output) from None

@@ -1242,6 +1242,7 @@ class Miner:
                     max_tokens=MAX_OUTPUT_TOKENS,
                     timeout=300,
                     grammar=grammar,
+                    response_schema=schema,
                     reasoning_effort="none",
                 )
             except ProviderError as error:

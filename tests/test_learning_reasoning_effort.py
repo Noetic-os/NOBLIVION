@@ -55,6 +55,29 @@ def test_none_reaches_the_request_body_of_a_call_and_a_probe():
     assert [payload["reasoning_effort"] for payload in sent] == ["none", "none"]
 
 
+@pytest.mark.parametrize(
+    "model,expected", [("served-fixture", "served-fixture"), ("", None), (7, None)]
+)
+def test_replies_name_the_served_model_and_grammar_wins(model, expected):
+    sent = []
+    local = provider()
+    raw = {"model": model, **answer("A")}
+    raw["choices"][0]["logprobs"] = {
+        "content": [{"top_logprobs": [{"token": "A", "logprob": 0.0}]}]
+    }
+    local._post = lambda payload, timeout: sent.append(payload) or raw
+    messages = [{"role": "user", "content": "x"}]
+    assert (
+        local.complete(
+            messages, max_tokens=10, timeout=1, grammar="root", response_schema={"type": "object"}
+        ).model
+        == expected
+    )
+    assert local.letters(messages, ("A", "B"), timeout=1).model == expected
+    assert sent[0]["structured_outputs"] == {"grammar": "root"}
+    assert "response_format" not in sent[0]
+
+
 def test_an_unknown_effort_is_refused():
     with pytest.raises(ValueError):
         provider("medium")

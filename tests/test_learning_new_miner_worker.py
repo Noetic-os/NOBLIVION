@@ -5,8 +5,10 @@ import json
 import logging
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,6 +73,7 @@ SCHEMAS = {
 LIMITS = BudgetLimits(max_calls=1000, max_seconds=10**7, max_tokens=10**9)
 SUPPORT_YES = '{"supported": true, "sure": 95, "kind": "none"}'
 SUPPORT_NO = '{"supported": false, "sure": 100, "kind": "changed condition"}'
+CHECK_REPLY = json.dumps(CHECK_ANSWER)
 
 
 class Model:
@@ -78,9 +81,14 @@ class Model:
 
     endpoint, model = "http://127.0.0.1:9/v1", "fixture-model"
 
-    def __init__(self, before=lambda number, kind: None, check=CHECK_ANSWER, letters=None):
+    def __init__(
+        self, before=lambda number, kind: None, check=CHECK_REPLY, letters=None, schema_check=None
+    ):
         self.before, self.check, self.check_letters = before, check, letters or {"A": 1.0}
+        self.schema_check = schema_check
+        self.served_model = None
         self.checks, self.sent, self.old = [], [], 0
+        self.forms = []
         self.before_old = lambda: None
 
     def estimate_cost(self, tokens):
@@ -92,7 +100,10 @@ class Model:
         answer = default() if answer is None else answer
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return self.served(answer)
+
+    def served(self, reply):
+        return SimpleNamespace(**{**vars(reply), "model": self.served_model})
 
     def letters(self, messages, letters, *, timeout, reasoning_effort):
         assert timeout == 300 and reasoning_effort == "none"
@@ -100,7 +111,7 @@ class Model:
             self.checks.append("logprobs")
             if isinstance(self.check_letters, Exception):
                 raise self.check_letters
-            return LetterResponse(self.check_letters, 9, None)
+            return self.served(LetterResponse(self.check_letters, 9))
         return self.answer("letters", messages, lambda: LetterResponse(unsure(messages), 9, None))
 
     def complete(
@@ -121,17 +132,34 @@ class Model:
             assert grammar is response_schema is reasoning_effort is None
             request = {"messages": messages, "temperature": temperature, "seed": seed}
             return self.answer("support", request, lambda: ProviderResponse(SUPPORT_YES, 700))
-        if grammar is None:
+        if grammar is None and (response_schema is None or reasoning_effort != "none"):
             self.old += 1
             self.before_old()
             return ProviderResponse('{"version":1,"candidates":[]}', 50)
         assert timeout == 300 and reasoning_effort == "none"
-        if grammar == CHECK_GRAMMAR:
-            self.checks.append("grammar")
-            if isinstance(self.check, Exception):
-                raise self.check
-            return ProviderResponse(self.check, 9)
+        form = "grammar" if grammar is not None else "json_schema"
+        if max_tokens == 32:
+            assert grammar == CHECK_GRAMMAR or response_schema == {
+                "type": "object",
+                "properties": {"answer": {"type": "string", "enum": ["blue"]}},
+                "required": ["answer"],
+                "additionalProperties": False,
+            }
+            self.checks.append(form)
+            check = (
+                self.schema_check
+                if form == "json_schema" and self.schema_check is not None
+                else self.check
+            )
+            if isinstance(check, Exception):
+                raise check
+            return self.served(ProviderResponse(check, 9))
         assert max_tokens == MAX_OUTPUT_TOKENS
+        self.forms.append(form)
+        if grammar is None:
+            grammar = ebnf(response_schema)
+        elif response_schema is not None:
+            assert SCHEMAS[grammar] == response_schema
         payload = messages[1]["content"]
         if SCHEMAS[grammar] is not READ_SCHEMA:
             payload = json.loads(payload)
@@ -397,6 +425,7 @@ def test_a_job_ends_with_a_saved_lesson_and_every_call_is_in_the_budget(store):
     assert result["status"] == "done" and result["results"][0]["action"] == "add"
     assert notes(store) == [RULE]
     assert model.checks == ["logprobs", "grammar"] and model.old == 0
+    assert model.forms and set(model.forms) == {"grammar"}
     budget = rows(store, "SELECT * FROM learning_budget ORDER BY created_at")
     assert len(budget) == 2 + len(model.sent)
     assert {row["status"] for row in budget} == {"settled"}
@@ -431,6 +460,127 @@ def test_the_lease_covers_one_call_of_the_miner(store):
 # --- the feature check -----------------------------------------------------
 
 
+@pytest.mark.parametrize("check", ['{"answer":"red"}', ProviderError("transport")])
+def test_json_schema_saves_lessons_when_grammar_fails(store, check):
+    capture(store, 1, RULE)
+    model = Model(check=check, schema_check='\n{ "answer" : "blue" }\n')
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [RULE]
+    assert model.checks == ["logprobs", "grammar", "json_schema"]
+    assert model.forms and set(model.forms) == {"json_schema"} and model.old == 0
+
+
+def test_grammar_accepts_different_space_and_needs_no_served_model(store):
+    capture(store, 1, RULE)
+    model = Model(check='\n{ "answer" : "blue" }\n')
+    model.served = lambda reply: reply
+    assert run(store, model)["status"] == "done"
+    assert notes(store) == [RULE]
+    assert model.checks == ["logprobs", "grammar"]
+    assert model.forms and set(model.forms) == {"grammar"}
+
+
+@pytest.mark.parametrize(
+    "kind,content",
+    [
+        ("letters", None),
+        ("support", None),
+        ("complete", "{}"),
+        ("complete", '{"checks":[0]}'),
+        ("complete", '{"checks":[{"id":"private answer"}]}'),
+        (
+            "complete",
+            '{"checks":[{"id":"private answer","proof":"","extra":"","supported":"maybe",'
+            '"need":"","clear":"yes","lasting":"yes","useful":"yes"}]}',
+        ),
+    ],
+)
+def test_a_changed_model_server_retries_from_the_first_request(store, caplog, kind, content):
+    capture(store, 1, RULE)
+    memory = MinerMemory()
+    model = Model(schema_check=CHECK_REPLY)
+    model.served_model = "first-model"
+
+    def change(number, call_kind):
+        if number > 1 and call_kind == kind:
+            model.check = '{"answer":"red"}'
+            if content is not None:
+                return ProviderResponse(content, 9)
+            model.served_model = "second-model"
+
+    model.before = change
+    with caplog.at_level(logging.WARNING, logger="noblivion.learning"):
+        result = run(store, model, memory=memory)
+    assert result["error"] == "Provider:invalid"
+    assert (job(store)["status"], job(store)["attempts"]) == ("pending", 1)
+    assert notes(store) == []
+    assert not memory._jobs
+    [warning] = caplog.records
+    assert "private answer" not in warning.getMessage()
+    assert RULE not in warning.getMessage()
+
+    old_calls, old_forms = len(model.sent), len(model.forms)
+    model.before = lambda *_: None
+    retry = run(store, model, memory=memory)
+    assert retry["status"] == "done" and retry["job_id"] == result["job_id"]
+    assert notes(store) == [RULE]
+    assert model.checks == ["logprobs", "grammar", "logprobs", "grammar", "json_schema"]
+    assert model.sent[old_calls] == model.sent[0]
+    assert set(model.forms[old_forms:]) == {"json_schema"} and model.old == 0
+
+
+def test_a_late_reply_does_not_forget_a_newer_feature_check(caplog):
+    entered, release = threading.Event(), threading.Event()
+
+    def wait_on_old_request(number, kind):
+        if number == 1:
+            entered.set()
+            assert release.wait(5)
+            return ProviderResponse("{}", 9)
+
+    model = Model(wait_on_old_request, schema_check=CHECK_REPLY)
+    model.served_model = "first-model"
+    memory = MinerMemory()
+    worker = SimpleNamespace(
+        provider=model,
+        memory=memory,
+        _reserved_call=lambda job, messages, state, send, **options: send(),
+    )
+
+    def adapter(job_id):
+        return learning_miner_worker._Provider(worker, {"id": job_id}, {})
+
+    def read_reply(provider):
+        return provider.complete(
+            [{"role": "system", "content": "Read the source."}, {"role": "user", "content": RULE}],
+            max_tokens=MAX_OUTPUT_TOKENS,
+            timeout=300,
+            grammar=ebnf(READ_SCHEMA),
+            response_schema=READ_SCHEMA,
+            reasoning_effort="none",
+        )
+
+    first, second = adapter("first"), adapter("second")
+    with ThreadPoolExecutor(max_workers=1) as threads:
+        late = threads.submit(read_reply, first)
+        try:
+            assert entered.wait(5)
+            model.served_model = "second-model"
+            model.check = '{"answer":"red"}'
+            with pytest.raises(learning_miner_worker._StopJob):
+                read_reply(second)
+            reply = read_reply(adapter("retry"))
+        finally:
+            release.set()
+        with pytest.raises(learning_miner_worker._StopJob):
+            late.result(timeout=5)
+
+    assert read_reply(adapter("retry")) is reply
+    assert model.checks == ["logprobs", "grammar", "logprobs", "grammar", "json_schema"]
+    assert model.forms == ["grammar", "grammar", "json_schema"]
+    assert len(caplog.records) == 1
+
+
 @pytest.mark.parametrize(
     "features,missing",
     [
@@ -447,8 +597,8 @@ def test_a_server_without_a_feature_runs_the_old_miner(store, caplog, features, 
     model, memory = Model(**features), MinerMemory()
     with caplog.at_level(logging.WARNING, logger="noblivion.learning"):
         assert run(store, model, memory=memory)["status"] == "done"
-        checks = list(model.checks)
         assert run(store, model, memory=memory)["status"] == "done"
+    checks = ["logprobs"] if missing == "logprobs" else ["logprobs", "grammar", "json_schema"]
     assert model.checks == checks and model.sent == [] and model.old == 2
     assert [record.getMessage() for record in caplog.records] == [
         f"the model server has no {missing}; the old miner runs until the next start"
@@ -456,17 +606,19 @@ def test_a_server_without_a_feature_runs_the_old_miner(store, caplog, features, 
     for row in rows(store, "SELECT progress FROM learning_jobs"):
         assert json.loads(row["progress"])["miner"] == {"name": "old", "missing": missing}
     # A new start asks again.
-    assert MinerMemory().missing == {}
+    assert MinerMemory()._servers == {}
 
 
-@pytest.mark.parametrize("features", [{"letters": None}, {"check": None}])
-def test_an_unreachable_server_is_not_a_missing_feature(store, features):
+@pytest.mark.parametrize("feature", ["letters", "check", "schema_check"])
+def test_an_unreachable_server_is_not_a_missing_feature(store, feature):
     capture(store, 1, RULE)
     memory = MinerMemory()
-    model = Model(**{key: ProviderError("unavailable") for key in features})
+    options = {"check": "{}"} if feature == "schema_check" else {}
+    options[feature] = ProviderError("unavailable")
+    model = Model(**options)
     assert run(store, model, memory=memory)["error"] == "Provider:unavailable"
     assert (job(store)["status"], job(store)["attempts"]) == ("pending", 0)
-    assert memory.missing == {} and model.old == 0
+    assert memory._servers == {} and model.old == 0
     assert run(store, Model(), memory=memory)["status"] == "done"
     assert notes(store) == [RULE]
 
@@ -563,7 +715,7 @@ def test_the_memory_is_bounded_and_forgets_a_job_that_is_over(store):
     capture(store, 1, RULE)
     memory = MinerMemory()
     for number in range(learning_miner_worker.MEMORY_JOBS + 5):
-        memory.replies(f"other-{number}")
+        memory._replies(f"other-{number}")
     assert len(memory._jobs) == learning_miner_worker.MEMORY_JOBS
     seen = []
 
@@ -948,11 +1100,16 @@ class Server(BaseHTTPRequestHandler):
                     body["messages"],
                     max_tokens=body["max_tokens"],
                     timeout=300,
-                    grammar=body["structured_outputs"]["grammar"],
+                    grammar=body.get("structured_outputs", {}).get("grammar"),
+                    response_schema=body.get("response_format", {})
+                    .get("json_schema", {})
+                    .get("schema"),
                     reasoning_effort=body["reasoning_effort"],
                 )
                 choice["message"]["content"] = reply.content
             data = {"choices": [choice], "usage": {"total_tokens": reply.tokens}}
+            if reply.model is not None:
+                data["model"] = reply.model
             status = 200
         except Exception as exc:  # noqa: BLE001 - the test sees the status
             data, status = {"error": repr(exc)}, 400
@@ -966,9 +1123,14 @@ class Server(BaseHTTPRequestHandler):
         pass
 
 
-def test_the_worker_loops_run_the_new_miner_over_http(tmp_path):
+@pytest.mark.parametrize("form", ["grammar", "json_schema"])
+def test_the_worker_loops_run_the_new_miner_over_http(tmp_path, form):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
     server.fake = Model()
+    if form == "json_schema":
+        server.fake.check = '{"answer":"red"}'
+        server.fake.schema_check = CHECK_REPLY
+        server.fake.served_model = "served-fixture"
     server.looks = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     store = FakeStore(tmp_path)
@@ -987,7 +1149,10 @@ def test_the_worker_loops_run_the_new_miner_over_http(tmp_path):
         server.shutdown()
         server.server_close()
     assert RULE in notes(store)
-    assert server.fake.checks == ["logprobs", "grammar"]
+    checks = ["logprobs", "grammar"]
+    if form == "json_schema":
+        checks.append("json_schema")
+    assert server.fake.checks == checks and set(server.fake.forms) == {form}
     assert len(server.looks) >= 3
     first, second, third = server.looks[:3]
     assert first == {
